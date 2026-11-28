@@ -101,6 +101,9 @@ int main(int argc, char **argv) {
     static const int TO_SLAVE[] = {0, 1, 2, 3, 4, 5, 8, 9};
     int fails = 0;
     uint64_t n = 0, last_clk = 0, max_clk = 0, max_at = 0;
+    // the 50 MHz budget (1,133 clocks a sample): samples over it, and the worst sample apart from
+    // the reverb RAM region clears (a firmware effect change: up to 128 K words, here > 20,000 clocks)
+    uint64_t over = 0, clears = 0, max_nc = 0, max_nc_at = 0;
     char line[4096];
     const uint64_t guard = 200000ull * (total + 10);
     while (n < total && fails < 10 && clk < guard) {
@@ -160,7 +163,13 @@ int main(int argc, char **argv) {
         while (n < total && outs[0].size() > n && outs[1].size() > n) {
             const Out &m = outs[0][n], &s = outs[1][n];
             const uint64_t done = std::max(m.clk, s.clk);
-            if (n > 0) { const uint64_t d = done - last_clk; if (d > max_clk) { max_clk = d; max_at = n; } }
+            if (n > 0) {
+                const uint64_t d = done - last_clk;
+                if (d > max_clk) { max_clk = d; max_at = n; }
+                if (d > 1133) over++;
+                if (d > 20000) clears++;
+                else if (d > max_nc) { max_nc = d; max_nc_at = n; }
+            }
             last_clk = done;
             if (clocks_only) { n++; continue; }
             if (!fgets(line, sizeof line, ef)) { fprintf(stderr, "expect file ends at %llu\n", (unsigned long long)n); fails++; break; }
@@ -186,9 +195,11 @@ int main(int argc, char **argv) {
     }
     if (clk >= guard) { fprintf(stderr, "stopped: no progress (sample %llu)\n", (unsigned long long)n); fails++; }
     printf("%s %llu samples (two chips on one datapath); clocks a sample: mean %.1f max %llu (sample %llu); "
-           "reverb RAM a sample: master %.1f slave %.1f\n", fails ? "DIFFERENT" : clocks_only ? "clocks only:" : "identical",
+           "reverb RAM a sample: master %.1f slave %.1f; over 1,133 clocks: %llu samples (%llu reverb clears); "
+           "worst apart from clears %llu (sample %llu)\n", fails ? "DIFFERENT" : clocks_only ? "clocks only:" : "identical",
            (unsigned long long)n, n > 1 ? double(last_clk - (outs[0].empty() ? 0 : std::max(outs[0][0].clk, outs[1][0].clk))) / double(n - 1) : 0.0,
            (unsigned long long)max_clk, (unsigned long long)max_at,
-           n ? double(rv[0].acc) / double(n) : 0.0, n ? double(rv[1].acc) / double(n) : 0.0);
+           n ? double(rv[0].acc) / double(n) : 0.0, n ? double(rv[1].acc) / double(n) : 0.0,
+           (unsigned long long)over, (unsigned long long)clears, (unsigned long long)max_nc, (unsigned long long)max_nc_at);
     return fails ? 1 : 0;
 }

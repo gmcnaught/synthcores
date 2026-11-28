@@ -43,8 +43,8 @@
 // slave's MEG empty, which insertion effects on slave voices do not), which runs its program
 // while the datapath goes on: the other chip's voices, then the chip's own next sample, whose X
 // waits for the MEG before a random LFO step (the seed) and whose mixer waits for it before the
-// MEG's returns (m20-m2F; so the sample's end, which replaces the sends, comes after it). A
-// chip's commands wait for its MEG. The MELI inputs are wired here as the MU2000 wires them: the master's 0-13 are the slave's
+// MEG's returns (m20-m2F; so the sample's end, which replaces the sends, comes after it). Of a
+// chip's commands only the MEG's registers and keyon (which draws from the seed) wait for its MEG. The MELI inputs are wired here as the MU2000 wires them: the master's 0-13 are the slave's
 // MELO 0-13 of the previous sample, the slave's 0-5, 8, 9 the master's MELO 0-5, 8, 9 of the
 // previous sample, each clamped to +-2^26 (swp30_device::melo); the slave's 6, 7 (A/D) and the
 // others 0. Commands name their chip (cmd_chip); smp_valid comes when a chip's MEG ends, with
@@ -765,7 +765,8 @@ module swp30
                                 if (!cc) meli[i] <= i < 14 ? melo_clamp(mix_out1[i]) : 32'd0;
                                 else meli[i] <= (i <= 5 || i == 8 || i == 9) ? melo_clamp(melo_old[i]) : 32'd0;
                         end
-                    end else if (!megbusy[x]) begin
+                    end else if (!megbusy[x] || !(is_meg_reg(cmd_addr) || (cmd_kind == CMD_WRITE && cmd_addr == 12'h20e))) begin
+                        // only the MEG's registers and keyon (the seed) wait for the chip's MEG
                         if (x != cc) st <= E_SWAP;
                         else st <= E_CMD;
                     end
