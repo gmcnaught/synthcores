@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# MU2000 tests that need no ROMs (the CI entry point; runs from any directory):
+#   y3: the SWP30 HDL (hdl/swp30, AWM2 + mixer) on seeded stimuli (tools/swp30_stimgen.py, random
+#       wave memory) is identical to the reference (ref/swp30, S-MU2000's model) sample by sample,
+#       with every voice record checked after every sample. tests/y3/expected.txt pins each
+#       stimulus's hash and the reference's output hash, so a change in the generator or the
+#       reference shows as such.
+# Needs cmake, a C++20 compiler, Verilator 5; ninja optional.
+# Prints "mu2000 ci: N passed, N failed"; exits 1 on any failure.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+core="$(cd "$here/.." && pwd)"
+out="${MU2000_SIM_OUT:-$core/out/sim}"
+jobs="${MU2000_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
+gen=()
+command -v ninja >/dev/null && gen=(-G Ninja)
+command -v ccache >/dev/null && gen+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+sha() { if command -v sha256sum >/dev/null; then sha256sum | cut -c1-64; else shasum -a 256 | cut -c1-64; fi; }
+py=python3; command -v pypy3 >/dev/null && py=pypy3
+
+pass=0; failed=0
+step() {   # NAME COMMAND...
+    local name=$1; shift
+    if "$@"; then pass=$((pass + 1)); echo "== $name: PASS"
+    else failed=$((failed + 1)); echo "== $name: FAIL"; fi
+}
+
+# RECORD=1 rewrites tests/y3/expected.txt from this run (after checking the HDL)
+y3() {
+    local d="$out/y3ci" ok=0 seed secs want_stim want_ref got_stim got_ref
+    local rec=()
+    mkdir -p "$d"
+    while read -r seed secs want_stim want_ref; do
+        [ -z "$seed" ] || [ "${seed:0:1}" = "#" ] && continue
+        "$py" "$core/tools/swp30_stimgen.py" "$seed" "$d/$seed.txt" "$d/$seed.wave" --seconds "$secs"
+        got_stim=$(cat "$d/$seed.txt" "$d/$seed.wave" | sha)
+        "$out/swp30_replay" "$d/$seed.wave" "$d/$seed.txt" "$d/$seed.raw" > /dev/null
+        got_ref=$(sha < "$d/$seed.raw")
+        rec+=("$seed $secs $got_stim $got_ref")
+        if ! "$out/swp30_bench" "$d/$seed.wave" "$d/$seed.txt" --vcheck --quiet > "$d/$seed.out" 2>&1; then
+            echo "y3 seed $seed: HDL differs from the reference: $(tail -1 "$d/$seed.out")"; ok=1; continue
+        fi
+        if [ "${RECORD:-0}" != 1 ] && [ "$got_stim" != "$want_stim" ]; then
+            echo "y3 seed $seed: the stimulus changed ($got_stim)"; ok=1; continue
+        fi
+        if [ "${RECORD:-0}" != 1 ] && [ "$got_ref" != "$want_ref" ]; then
+            echo "y3 seed $seed: the reference's output changed ($got_ref)"; ok=1; continue
+        fi
+        echo "y3 seed $seed: identical ($(head -1 "$d/$seed.out"))"
+    done < "$here/y3/expected.txt"
+    if [ "${RECORD:-0}" = 1 ] && [ "$ok" = 0 ]; then
+        { grep '^#' "$here/y3/expected.txt"; printf '%s\n' "${rec[@]}"; } > "$d/expected.txt"
+        cp "$d/expected.txt" "$here/y3/expected.txt"
+    fi
+    return $ok
+}
+
+if cmake -Wno-dev -S "$core/sim" -B "$out" "${gen[@]}" -DCMAKE_BUILD_TYPE=Release >/dev/null &&
+   cmake --build "$out" -j "$jobs" --target swp30_bench swp30_replay >/dev/null; then
+    step y3 y3
+else
+    failed=$((failed + 1)); echo "== y3: FAIL (swp30_bench did not build)"
+fi
+echo "mu2000 ci: $pass passed, $failed failed"
+[ "$failed" = 0 ]

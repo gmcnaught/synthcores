@@ -143,6 +143,22 @@ S-MU2000 reads them [OBS, README]:
 
 Y1 and Y3 run in parallel, as U1 and U3 did for the MU50: they share nothing but the bench.
 
+## Status (2026-11-28)
+
+| # | Result |
+|---|---|
+| Y3 | First slice done: AWM2 and mixer, MEG not yet. `ref/swp30/` is S-MU2000's `swp30.cpp/.h` and `mamecompat.h` at the pin, copied by `tools/swp30_ref_extract.py` (C++ effects mode, save states and MEG JIT cut by exact text; the interpreter runs; bench counters added). `hdl/swp30/swp30.sv` + `swp30_pkg.sv` + generated `swp30_tables.svh` (`tools/swp30_tables.py`): one voice at a time through the pitch EG, streaming (8/12/16-bit and compressed, scaling, loops and loop adjust, one-shot end and release, backwards, finetune), interpolation, both filter stages with glides, the IIR pair, envelope, volume, LFO (all four types, the chip's random sequence), then the 96-input mixer; register reads, key-on masks, internal ports 0/4/6. The MEG is taken as an empty program (the reference's state until the CPU loads one): m20-m2F hold the previous sample's sends, the DAC outputs stay 0. Gate (`sim/swp30_bench`, `--vcheck`): every sample's 64 voice outputs and 32 mixer outputs, every read, the wave words read and every voice record after every sample equal to the reference. `tools/swp30_stimgen.py` seeds 1-9 (0.25-1 s, 362,025 samples), and seeds 101-102 on the real 32 MB wave ROM (local, not committed): identical. Coverage (seed 2): every format x scale x compression mode, backwards, one-shot ends, all 16 modes of both filters, gliding, LFO types 0-3, pitch EG moving, all envelope stages. CI (`tests/ci.sh`): seeds 11-14, 0.5 s each, with stimulus and reference-output hashes pinned in `tests/y3/expected.txt` |
+
+**Y3 measurements** (first slice, not optimised; one chip; wave latency 2 clocks in the bench):
+
+| Measure | Value |
+|---|---|
+| Engine clocks a sample | mean 2,170-2,850, max 6,205 over seeds 2-9 and the real-ROM runs (about 47 streaming voices a sample, denser than music) |
+| Per voice | about 40 clocks for a streaming voice (of which wave fetch and its wait about 10, compressed decode one clock a byte), 6 for a silent one; the mixer 449 clocks a sample (4 a voice, 6 for each of the 32 MEG/MELI inputs) |
+| Budget | 1,133 clocks a sample at 50 MHz for both chips. This slice needs about 3,400 for one chip with 64 streaming voices: about 6x short for two. Next: overlap the next voice's wave fetch with the current voice's arithmetic, parallel filter/IIR products, a wider mixer, or a faster datapath clock |
+| Wave reads | mean 85-162, max 357 32-bit words a sample a chip on the random stimuli (the HDL reads exactly the reference's words) |
+| Reverb RAM | the firmware's own effect program in S-MU2000 on the real ROMs (MIDI case `effects`, Hall 1 + chorus + variation): 68 accesses a sample on the master MEG (18 writes, 50 reads), 0 on the slave; at most 128 a chip (memory instructions are on every third step) |
+
 ## Open questions
 
 - **Fit (Y3):** whether the SH-2, its peripherals and the SWP30 fit beside the framework on the
