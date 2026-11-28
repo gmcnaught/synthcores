@@ -1,0 +1,56 @@
+--- a/src/devices/sound/swp00.cpp
++++ b/src/devices/sound/swp00.cpp
+@@ -247,31 +247,40 @@
+ 
+ void swp00_device::streaming_block::dpcm_step(u8 input)
+ {
++	// mu50 patch 0004: the decoder as the chip does it (synthcores issue #94; tarboh/S-MU2000
++	// doc/upstream.md #19, its swp30 fix). It matches all 79,999 SWP00 samples of the real-chip
++	// capture published in the discussion of MAME commit b75872cb (piano note 58, mode 2, scale 4).
++	//   acc   = s1 >> scale; D = delta + expand[in]
++	//   s1    = clamp((acc + D) << scale); Deff = (s1 >> scale) - acc (less than D when clamped)
++	//   y     = k*Deff + r, k/d = 7/8, 3/4, 1/2 (modes 0-2); delta = floor(y / d)
++	//   r     = y mod d taken as -d < r <= 0, carried to the next byte; mode 3: delta = 0
++	// The accumulator does not leak and the remainder is not dropped. The state keeps its layout:
++	// m_dpcm_delta holds delta * 256 + (-r).
+ 	u32 mode = m_format & 3;
+ 	u32 scale = (m_format >> 2) & 7;
+ 	s32 limit = max_value[scale];
+ 
+ 	m_dpcm_s0 = m_dpcm_s1;
+ 
+-	s32 delta = m_dpcm_delta + dpcm_expand[input];
+-	s32 sample = m_dpcm_s1 + (delta << scale);
++	s32 acc = m_dpcm_s1 >> scale;
++	s32 rem = -(m_dpcm_delta & 7);
++	s32 delta = (m_dpcm_delta >> 8) + dpcm_expand[input];
++	s32 sample = (acc + delta) * (1 << scale);
+ 
+-	if(sample < -0x8000) {
+-		sample = -0x8000;
+-		delta = 0;
+-	} else if(sample > limit) {
++	if(sample < -0x8000)
++		sample = -0x8000;
++	else if(sample > limit)
+ 		sample = limit;
+-		delta = 0;
+-	}
+ 	m_dpcm_s1 = sample;
++	delta = (sample >> scale) - acc;
+ 
++	s32 y;
+ 	switch(mode) {
+-	case 0: delta = delta * 7 / 8; break;
+-	case 1: delta = delta * 3 / 4; break;
+-	case 2: delta = delta     / 2; break;
+-	case 3: delta = 0; break;
++	case 0: y = delta * 7 + rem; m_dpcm_delta = (y >> 3) * 256 + ((y & 7) ? 8 - (y & 7) : 0); break;
++	case 1: y = delta * 3 + rem; m_dpcm_delta = (y >> 2) * 256 + ((y & 3) ? 4 - (y & 3) : 0); break;
++	case 2: y = delta     + rem; m_dpcm_delta = (y >> 1) * 256 + ((y & 1) ? 2 - (y & 1) : 0); break;
++	default: m_dpcm_delta = 0; break;
+ 	}
+-	m_dpcm_delta = delta;
+ }
+ 
+ void swp00_device::streaming_block::read_8c(wave_access_cache &wave, s16 &val0, s16 &val1)

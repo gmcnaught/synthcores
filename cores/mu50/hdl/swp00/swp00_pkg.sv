@@ -239,38 +239,39 @@ package swp00_pkg;
         return i[7] ? 32'h0 - base : base;
     endfunction
 
-    // C integer division by 2**n, truncating towards zero
-    function automatic logic [31:0] cdiv_pow2(input logic [31:0] x, input int n);
-        logic [31:0] bias;
-        bias = x[31] ? (32'd1 << n) - 32'd1 : 32'h0;
-        return 32'($signed(x + bias) >>> n);
-    endfunction
-
-    // streaming_block::dpcm_step on (s0, s1, delta): returns {s0, s1, delta}
-    // streaming_block::dpcm_step, in two parts (one a clock): the new sample with its clamp,
-    // returning {sample, delta}; then the delta decay of the mode
-    function automatic logic [47:0] dpcm_sample(input logic [7:0] format, input logic [15:0] s1,
-                                                 input logic [31:0] dpcm_delta, input logic [7:0] in);
+    // streaming_block::dpcm_step (mame/patches/0004: the chip's decoder, issue #94): from s1 and
+    // dpcm_delta (delta * 256 + (-r), -d < r <= 0) and the byte, returns {s1, dpcm_delta}.
+    //   acc = s1 >> scale; s1 = clamp((acc + delta + expand[in]) << scale)
+    //   Deff = (s1 >> scale) - acc; y = k*Deff + r; delta = floor(y / d); r = y mod d, as -d < r <= 0
+    //   k/d = 7/8, 3/4, 1/2 for modes 0-2; mode 3: delta = 0
+    function automatic logic [47:0] dpcm_step(input logic [7:0] format, input logic [15:0] s1,
+                                              input logic [31:0] dpcm_delta, input logic [7:0] in);
         logic [2:0]  scale;
-        logic [31:0] limit, delta, sample;
+        logic [31:0] limit, acc, delta, sample, deff, y, nd;
         scale = format[4:2];
         limit = 32'h7fff - ((32'd1 << scale) - 32'd1);    // max_value[]: 7fff 7ffe 7ffc ... 7f80
-        delta = dpcm_delta + dpcm_expand(in);
-        sample = {{16{s1[15]}}, s1} + (delta << scale);
-        if ($signed(sample) < $signed(-32'sh8000)) begin
-            sample = 32'hffff8000; delta = 32'h0;
-        end else if ($signed(sample) > $signed(limit)) begin
-            sample = limit; delta = 32'h0;
-        end
-        return {sample[15:0], delta};
-    endfunction
-    function automatic logic [31:0] dpcm_decay(input logic [7:0] format, input logic [31:0] delta);
+        acc = 32'($signed({{16{s1[15]}}, s1}) >>> scale);
+        delta = 32'($signed(dpcm_delta) >>> 8) + dpcm_expand(in);
+        sample = (acc + delta) << scale;
+        if ($signed(sample) < $signed(-32'sh8000)) sample = 32'hffff8000;
+        else if ($signed(sample) > $signed(limit)) sample = limit;
+        deff = 32'($signed(sample) >>> scale) - acc;
         case (format[1:0])
-            2'd0: return cdiv_pow2(delta * 32'd7, 3);
-            2'd1: return cdiv_pow2(delta * 32'd3, 2);
-            2'd2: return cdiv_pow2(delta, 1);
-            default: return 32'h0;
+            2'd0: begin
+                y = deff * 32'd7 - {29'h0, dpcm_delta[2:0]};
+                nd = (32'($signed(y) >>> 3) << 8) | {29'h0, 3'd0 - y[2:0]};
+            end
+            2'd1: begin
+                y = deff * 32'd3 - {29'h0, dpcm_delta[2:0]};
+                nd = (32'($signed(y) >>> 2) << 8) | {30'h0, 2'd0 - y[1:0]};
+            end
+            2'd2: begin
+                y = deff - {29'h0, dpcm_delta[2:0]};
+                nd = (32'($signed(y) >>> 1) << 8) | {31'h0, y[0]};
+            end
+            default: nd = 32'h0;
         endcase
+        return {sample[15:0], nd};
     endfunction
 
     // mixer_block::volume_apply multiplier: (0x1000000 - (m << 15)) >> e, 0 when level >= 0xfff
