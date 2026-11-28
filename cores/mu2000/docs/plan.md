@@ -35,6 +35,14 @@ was read in the reference or measured; [INF] marks inferences; [UNK] what is sti
   (no ROMs) passes [OBS, 2026-11-28]. Logging patches for the traces go in
   `cores/mu2000/ref/patches/` and are applied to a worktree of the pinned commit; `../s-mu2000`
   itself stays at the pin.
+- **S-MU2000's own suite on this Mac with the user's ROMs** (2026-11-28): 62 of 63 render
+  fingerprints equal [OBS]. `fxchange` gives `pcm_sha1` `19bf300c…` against the committed
+  `f53261ca…` (envelope max difference 0.43%). It is the same with JIT on and off, threaded and
+  single-threaded, at -O3 and at -O1 with ASan + UBSan (no reports on the interpreter path),
+  arm64 and x86-64 (Rosetta), and at `6a18898`, the commit that recorded the fingerprint [OBS].
+  The cause is outside this machine's builds [UNK: the author's ROM files or tool versions]. The
+  gates use hashes recorded here. Under ASan the arm64 SH-2 JIT overflows a vector in
+  `sh2_device::jit::init`; the reference harness runs the interpreter.
 - **Upstream changes:** S-MU2000 is one person's project and still changing (last push
   2026-11-11). Moving the pin is a deliberate step: rerun every gate, record the changed hashes.
 
