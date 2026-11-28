@@ -74,7 +74,8 @@ def chip(data, fmt):
 
 
 def main():
-    rows = [line.split() for line in open(sys.argv[1]) if line.strip()]
+    with open(sys.argv[1]) as f:
+        rows = [line.split() for line in f if line.strip()]
     fmt = int(sys.argv[2], 0) if len(sys.argv) > 2 else 0x12
     data = [int(r[1]) for r in rows]
     cap = [int(r[2]) for r in rows]
