@@ -3,7 +3,8 @@
 // at (X0, Y0): a state band of 200 pixels (red: no ROM pack, amber: loading, blue: ROM pack but
 // not running, green: running), then 40-pixel boxes 20 pixels apart for MIDI (white while bytes
 // arrive), underrun (bright red now, dark red seen) and lag (amber seen). Combinational: the
-// renderer passes the coordinates of the pixel it is colouring.
+// renderer passes the coordinates of the pixel it is colouring. The labels under the boxes are
+// in the panel art (modules/synthframe/tools/panel_art.py, type: strip).
 module synthframe_status_strip #(
     parameter int X0 = 0,
     parameter int Y0 = 0

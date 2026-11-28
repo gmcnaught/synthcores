@@ -40,7 +40,10 @@ are the dynamic elements. `panel_art.py PANEL.yaml --hdl DIR --name NAME` writes
 The renderer includes both `.svh` files, instantiates `synthframe_panel_art` with the pixel
 counters, and uses its colour wherever the LCD and the status strip do not draw. Fonts:
 `tools/fonts/` (Inter, SIL OFL 1.1). The palette keeps off the status strip's band colours,
-which the smoke tests search for.
+which the smoke tests search for. A `type: strip` entry also puts the strip's labels (STATUS,
+MIDI IN, UNDERRUN, LAG) in the art, in the cell row below it; the palette is chosen without them
+(their pixels take the nearest art colour), so they move no other colour. `label_color` sets
+their colour (default: the theme's `dim` on a dark case, dark ink on a light one).
 
 ## Character LCD read port
 

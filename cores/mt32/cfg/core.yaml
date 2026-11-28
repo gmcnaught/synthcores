@@ -1,4 +1,4 @@
 # Read by modules/synthframe/bin/synthcore, which writes the Quartus project in mister/.
 name: MT32
 mister:
-  seed: 1
+  seed: 3   # seed 1 missed the core clock by 0.537 ns (MCS96 divider) after the status strip labels; 3: +0.252 ns

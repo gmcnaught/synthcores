@@ -117,6 +117,24 @@ def expand(spec, base='.'):
     return out
 
 
+# synthframe_status_strip's boxes, from its left edge: (x offset, width, label)
+STRIP_BOXES = ((0, 200, 'STATUS'), (220, 40, 'MIDI IN'), (280, 40, 'UNDERRUN'), (340, 40, 'LAG'))
+
+
+def strip_labels(im, d, x, y, e, dim):
+    """The status strip's labels, centred under its boxes, in the first 8-line cell row below
+    it (one row of tiles); `label_color` sets their colour, else the theme's dim ink on a dark
+    case and dark ink on a light one."""
+    top = -(-(y + 20) // 8) * 8
+    if 'label_color' in e:
+        c = rgb(e['label_color'])
+    else:
+        r, g, b = im.getpixel((x + 210, top + 4))[:3]
+        c = dim if 0.299 * r + 0.587 * g + 0.114 * b < 128 else (0x30, 0x38, 0x48)
+    for dx, w, s in STRIP_BOXES:
+        text(d, (x + dx + w / 2, top + 8), s, 8, c, anchor='ms', weight='Bold')
+
+
 def pressed_face(face):
     """A pressed button's face: lighter, and never equal to the face (dark faces too)."""
     return tuple(min(255, int(v * 1.25) + 40) for v in face)
@@ -133,8 +151,9 @@ def bevel_rect(d, r, face, radius=3, depth=2, pressed=False):
                          y + h - 2 - depth // 2], max(0, radius - 1), fill=face)
 
 
-def draw(spec, lit=False, pressed=False, hdl=False, base='.'):
-    """hdl: the art the ROMs hold (no LCD contents, no status strip, no LED highlight)."""
+def draw(spec, lit=False, pressed=False, hdl=False, base='.', labels=True):
+    """hdl: the art the ROMs hold (no LCD contents, no status strip, no LED highlight).
+    labels: the status strip's labels (build_rom adds them after choosing the palette)."""
     W, H = spec.get('size', [800, 600])
     th = spec.get('theme', {})
     bg = rgb(th.get('background', '#101828'))
@@ -297,9 +316,11 @@ def draw(spec, lit=False, pressed=False, hdl=False, base='.'):
             else:
                 text(d, (x + w / 2, y + h / 2), e.get('placeholder', 'LCD'), 14, (40, 40, 40))
         elif t == 'strip':
+            x, y = e['at']
+            if labels:
+                strip_labels(im, d, x, y, e, dim)
             if hdl:
                 continue
-            x, y = e['at']
             d.rectangle([x, y, x + 199, y + 19], fill=(0x20, 0xc0, 0x40))
             for i, c in enumerate([(255, 255, 255), (0x30, 0x38, 0x48), (0x30, 0x38, 0x48)]):
                 d.rectangle([x + 220 + 60 * i, y, x + 259 + 60 * i, y + 19], fill=c)
@@ -321,7 +342,10 @@ def draw(spec, lit=False, pressed=False, hdl=False, base='.'):
 
 def build_rom(spec, bpp, base='.'):
     """Tile map, tiles, palettes and element list for synthframe_panel_art."""
-    im, dyn = draw(spec, hdl=True, base=base)
+    # the palette comes from the art without the status strip's labels, so adding them moves no
+    # other colour; their pixels take the nearest art colour below
+    im, dyn = draw(spec, hdl=True, base=base, labels=False)
+    lab = np.asarray(draw(spec, hdl=True, base=base)[0], dtype=np.int32)
     W, H = im.size
     a = np.asarray(im, dtype=np.int32)
     cols, rows = W // 8, H // 8
@@ -360,6 +384,10 @@ def build_rom(spec, bpp, base='.'):
     # the smoke tests find synthframe_status_strip by its state band's colours: keep the art off
     strip = {(0x20, 0xc0, 0x40), (0xe0, 0xa0, 0x20), (0x20, 0x60, 0xc0), (0xc0, 0x20, 0x20)}
     pal = [(c[0], c[1], c[2] ^ 1) if c in strip else c for c in pal]
+    new = np.any(lab != a, axis=2)
+    if new.any():
+        pa = np.array(pal, np.int32)
+        idx[new] = np.argmin(((lab[new][:, None, :] - pa[None, :, :]) ** 2).sum(axis=2), axis=1)
     for r, u in enumerate(reserved):
         sel = mine & np.all(a == u, axis=2)
         idx[sel] = nstat + r
