@@ -5,14 +5,17 @@
 // (kind, address, data, time) and the FPGA clocks per CPU state; mu50_bench --bushash gives the
 // same hash for the same run on the board alone (memories in C++ arrays).
 //
-//   mu50_top_bench PACK.rom SAMPLES [--lat N] [--rx RXLOG] [--pace] [--frame OUT.ppm]
+//   mu50_top_bench PACK.rom SAMPLES [--lat N] [--rx RXLOG] [--pace] [--frame OUT.ppm] [--keys T:CODE,...]
 // --lat: DDR3 read latency in clocks (default 12). --rx: MAME's MU_RX_LOG; its bytes are sent on
 // the UART at 31,250 baud, each when the CPU reaches the time MAME's started. --pace: real-time
 // pacing on (prints the audio FIFO underruns). The bytes on the UART's transmit pin (MIDI out,
 // 31,250 baud) are printed in hex. --frame: after the run, one 800 x 600 video frame as a PPM.
+// --keys: panel keys, each a PS/2 set-2 scan code (mu50_top's map) held 0.1 s from T seconds of
+// samples, e.g. 3:3c,3.5:49,4:49,4.5:49,5:5a = Util, Select > three times, Enter (the demo).
 #include "Vmu50_top.h"
 #include "Vmu50_top___024root.h"
 #include "verilated.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -34,12 +37,24 @@ int main(int argc, char **argv) {
     int lat = 12;
     bool pace = false;
     const char *frame_fn = nullptr;
+    struct Kev { uint64_t at; unsigned code; int down; };
+    std::vector<Kev> kev;
     struct Mb { uint64_t t; uint8_t b; };
     std::deque<Mb> mbytes;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--lat") && i + 1 < argc) lat = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--pace")) pace = true;
         else if (!strcmp(argv[i], "--frame") && i + 1 < argc) frame_fn = argv[++i];
+        else if (!strcmp(argv[i], "--keys") && i + 1 < argc) {
+            // SECONDS:SCANCODE,...: a PS/2 key held 0.1 s from that many seconds of samples
+            for (char *t = strtok(argv[++i], ","); t; t = strtok(nullptr, ",")) {
+                double sec; unsigned code;
+                if (sscanf(t, "%lf:%x", &sec, &code) != 2) { fprintf(stderr, "--keys: %s\n", t); return 1; }
+                kev.push_back({(uint64_t)(sec * 44100), code, 1});
+                kev.push_back({(uint64_t)((sec + 0.1) * 44100), code, 0});
+            }
+            std::sort(kev.begin(), kev.end(), [](const Kev &a, const Kev &b) { return a.at < b.at; });
+        }
         else if (!strcmp(argv[i], "--rx") && i + 1 < argc) {
             // decode MAME's pin changes (320 states a bit) back into bytes and start times
             FILE *g = fopen(argv[++i], "r");
@@ -148,7 +163,12 @@ int main(int argc, char **argv) {
     uint64_t w_smp0 = 0;
     int64_t w_lag = 0;
     int w_und0 = 0;
+    size_t kn = 0;
     while (samples < want) {
+        if (kn < kev.size() && samples >= kev[kn].at) {   // hps_io ps2_key: [10] toggles, [9] pressed
+            c->ps2_key = ((~c->ps2_key) & 0x400) | (kev[kn].down << 9) | (kev[kn].code & 0xff);
+            kn++;
+        }
         if (u_bit < 0 && clk >= u_next && !mbytes.empty() && r->mu50_top__DOT__vtime >= mbytes.front().t) {
             u_frame = (1 << 9) | (mbytes.front().b << 1);   // start 0, data, stop 1
             mbytes.pop_front();

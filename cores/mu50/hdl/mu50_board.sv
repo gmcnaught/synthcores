@@ -42,6 +42,11 @@ module mu50_board #(
     output logic [31:0]   dm_wdata,
     input  logic          dm_ack,
     input  logic [31:0]   dm_rdata,
+    output logic          pf_req,         // delay line prefetch reads (swp00_meg.sv)
+    output logic [18:0]   pf_addr,
+    input  logic          pf_ready,
+    input  logic          pf_rsp,
+    input  logic [31:0]   pf_rdata,
 
     // audio
     output logic          smp_valid,
@@ -248,7 +253,8 @@ module mu50_board #(
         .smp_valid(sw_smp_valid), .smp_l, .smp_r, .sample_count,
         .mix_valid(), .mix,
         .wv_req, .wv_addr, .wv_line, .wv_ack, .wv_data,
-        .dm_req, .dm_we, .dm_addr, .dm_wdata, .dm_ack, .dm_rdata
+        .dm_req, .dm_we, .dm_addr, .dm_wdata, .dm_ack, .dm_rdata,
+        .pf_req, .pf_addr, .pf_ready, .pf_rsp, .pf_rdata
     );
     assign smp_valid = sw_smp_valid;
 
