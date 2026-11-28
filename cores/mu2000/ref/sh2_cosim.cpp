@@ -21,7 +21,12 @@
 
 #include "Vsh2_cosim.h"
 #include "Vsh2_cosim___024root.h"
+#include "Vsh2_cosim__Dpi.h"
 #include "verilated.h"
+
+#include <array>
+#include <deque>
+#include <map>
 
 #include <cstdio>
 #include <cstdlib>
@@ -145,6 +150,17 @@ struct bus_timing {
 	}
 };
 
+// ---- Lockstep check (MU2000_COSIM_CHECK=1): S-MU2000's interpreter runs beside the core on its
+// own (otherwise unused) CPU state. When the core retires instruction k, the interpreter executes
+// one instruction; its data reads get the values the core read for k (address and size checked),
+// its writes are compared with the core's for k, and then R0-R15, PR, SR, GBR and VBR are compared
+// with the core's after k. An interrupt the core takes (its exception steps, tagged with the last
+// instruction issued before them) is replayed in the interpreter before the handler's first
+// instruction: push SR, push PC, set the mask to the accepted level, read the vector.
+struct bus_access { u32 addr; int size; u32 value; };
+struct group { std::deque<bus_access> reads, writes; std::deque<unsigned> levels; };   // levels: one per vector read
+struct retire_rec { u32 seq, pc, ir; u64 cycle; std::array<u32, 17> r; };
+
 struct cosim {
 	VerilatedContext ctx;
 	Vsh2_cosim top{&ctx};
@@ -154,6 +170,19 @@ struct cosim {
 	u32 key_a = 0; bool key_wr = false, key_id = false; unsigned key_ba = 0;
 	u64 n_int = 0, n_cycles = 0, n_wait = 0;
 	std::FILE *trace = nullptr;
+
+	// lockstep check
+	bool check = false;
+	std::array<u32, 17> gpr{};                   // the core's R0-R15, PR in program order (WB)
+	std::map<u32, std::vector<std::pair<int, u32>>> ctrl, ctrl_exc;   // seq -> (SR/GBR/VBR, value)
+	std::map<u32, group> real_groups, exc_groups;
+	std::deque<retire_rec> retires;
+	u32 sr = 0xf0, gbr = 0, vbr = 0;             // the core's, rebuilt in program order
+	u64 now = 0;
+	u64 n_checked = 0, n_mismatch = 0, n_replayed_ints = 0;
+	group *cur = nullptr;                        // the group the interpreter is consuming
+	u32 cur_seq = 0;
+	bool cur_bad = false;
 
 	void clock()
 	{
@@ -208,12 +237,33 @@ bool sh2_device::cosim_enabled()
 }
 
 static cosim *g_cosim = nullptr;
+
+static bool want_check()
+{
+	const char *e = std::getenv("MU2000_COSIM_CHECK");
+	return e && *e && *e != '0';
+}
+
+extern "C" svBit cosim_check_on() { return want_check(); }
+extern "C" void cosim_ev_reg(unsigned n, unsigned v) { if (g_cosim && n < 17) g_cosim->gpr[n] = v; }
+extern "C" void cosim_ev_ctrl(unsigned seq, svBit exc, unsigned which, unsigned v)
+{
+	if (g_cosim) (exc ? g_cosim->ctrl_exc : g_cosim->ctrl)[seq].push_back({int(which), v});
+}
+extern "C" void cosim_ev_retire(unsigned seq, unsigned pc, unsigned ir)
+{
+	if (g_cosim) g_cosim->retires.push_back({seq, pc, ir, g_cosim->now, g_cosim->gpr});
+}
 static void cosim_report()
 {
 	if (g_cosim && std::getenv("MU2000_COSIM_STATS"))
 		std::fprintf(stderr, "cosim: %llu cycles, %llu bus wait cycles, %llu interrupts, %llu refreshes\n",
 		             (unsigned long long)g_cosim->n_cycles, (unsigned long long)g_cosim->n_wait,
 		             (unsigned long long)g_cosim->n_int, (unsigned long long)g_cosim->bt.n_refresh);
+	if (g_cosim && g_cosim->check)
+		std::fprintf(stderr, "cosim check: %llu instructions checked against the interpreter, %llu interrupts replayed, "
+		             "%llu mismatches\n", (unsigned long long)g_cosim->n_checked,
+		             (unsigned long long)g_cosim->n_replayed_ints, (unsigned long long)g_cosim->n_mismatch);
 	if (g_cosim && g_cosim->trace)
 		std::fflush(g_cosim->trace);
 }
@@ -228,6 +278,7 @@ void sh2_device::cosim_reset()
 			c->trace = std::fopen(t, "w");
 	}
 	cosim &c = *static_cast<cosim *>(m_cosim);
+	c.check = want_check();
 	c.reset();
 	c.bt = bus_timing();
 	c.bt.bsc = cosim_bsc();
@@ -239,6 +290,7 @@ void sh2_device::cosim_run()
 	auto &t = c.top;
 	while (m_sh2_state->icount > 0) {
 		const u64 now = total_cycles();
+		c.now = now;
 		// interrupt request from S-MU2000's INTC, compared with the core's mask
 		const int lvl = m_sh2_state->internal_irq_level;
 		// the bus outputs and the mask come from the core's registers: valid since the last clock
@@ -263,11 +315,21 @@ void sh2_device::cosim_run()
 				c.n_wait++;
 			} else {
 				c.in_access = false;
+				group *g = nullptr;
+				if (c.check && t.bus_ma) {
+					if (t.tag_ma_real) g = &c.real_groups[t.tag_ma_seq];
+					else if (t.tag_ma_exc) {
+						g = &c.exc_groups[t.tag_ma_seq];
+						if (!wr) g->levels.push_back(t.int_lvl_latch);
+					}
+				}
 				if (wr) {
 					const u32 d = t.bus_wdata;
 					if (size == 4) write_long(addr, d);
 					else if (size == 2) write_word(addr, u16(d >> shift));
 					else write_byte(addr, u8(d >> shift));
+					if (g)
+						g->writes.push_back({addr, size, size == 4 ? d : size == 2 ? u32(u16(d >> shift)) : u32(u8(d >> shift))});
 					// a refresh timer write restarts the refresh schedule
 					if ((addr & ~3u) == 0xffff862c || (addr & ~3u) == 0xffff8630)
 						c.bt.timer_reprogrammed(now + 1);
@@ -280,6 +342,8 @@ void sh2_device::cosim_run()
 					else if (size == 2) v = u32(read_word(addr)) << shift;
 					else v = u32(read_byte(addr)) << shift;
 					t.mem_rdata = v;
+					if (g)
+						g->reads.push_back({addr, size, size == 4 ? v : size == 2 ? u32(u16(v >> shift)) : u32(u8(v >> shift))});
 					if (c.trace && is_dev(addr))
 						std::fprintf(c.trace, "R %llu %d %08x %x\n", (unsigned long long)now, size, addr,
 						             size == 4 ? v : size == 2 ? u32(u16(v >> shift)) : u32(u8(v >> shift)));
@@ -297,8 +361,149 @@ void sh2_device::cosim_run()
 			cosim_interrupt_taken(vec);
 		}
 		c.n_cycles++;
+		while (c.check && !c.retires.empty()) {
+			cosim_shadow_step(&c.retires.front());
+			c.retires.pop_front();
+		}
 		m_sh2_state->icount--;
 	}
+}
+
+static void mismatch(cosim &c, const retire_rec &r, const char *what)
+{
+	c.n_mismatch++;
+	c.cur_bad = true;
+	if (c.n_mismatch <= 20)
+		std::fprintf(stderr, "cosim check: instruction %u at %08x (%04x), cycle %llu: %s\n", r.seq, r.pc, r.ir,
+		             (unsigned long long)r.cycle, what);
+}
+
+// the interpreter's data accesses while it shadows the core (sh2.cpp read_*/write_* call these)
+u32 sh2_device::cosim_shadow_read(offs_t a, int size)
+{
+	cosim &c = *static_cast<cosim *>(m_cosim);
+	if (!c.cur || c.cur->reads.empty()) {
+		if (!c.cur_bad && c.n_mismatch < 20)
+			std::fprintf(stderr, "cosim check: instruction %u: the interpreter reads %d bytes at %08x, the core read nothing more\n",
+			             c.cur_seq, size, u32(a));
+		c.n_mismatch += !c.cur_bad; c.cur_bad = true;
+		return 0;
+	}
+	const bus_access x = c.cur->reads.front();
+	c.cur->reads.pop_front();
+	if (x.addr != u32(a) || x.size != size) {
+		if (!c.cur_bad && c.n_mismatch < 20)
+			std::fprintf(stderr, "cosim check: instruction %u: the interpreter reads %d bytes at %08x, the core %d at %08x\n",
+			             c.cur_seq, size, u32(a), x.size, x.addr);
+		c.n_mismatch += !c.cur_bad; c.cur_bad = true;
+	}
+	return x.value;
+}
+
+void sh2_device::cosim_shadow_write(offs_t a, u32 v, int size)
+{
+	cosim &c = *static_cast<cosim *>(m_cosim);
+	if (!c.cur || c.cur->writes.empty()) {
+		if (!c.cur_bad && c.n_mismatch < 20)
+			std::fprintf(stderr, "cosim check: instruction %u: the interpreter writes %0*x to %08x, the core wrote nothing more\n",
+			             c.cur_seq, size * 2, v, u32(a));
+		c.n_mismatch += !c.cur_bad; c.cur_bad = true;
+		return;
+	}
+	const bus_access x = c.cur->writes.front();
+	c.cur->writes.pop_front();
+	if (x.addr != u32(a) || x.size != size || x.value != v) {
+		if (!c.cur_bad && c.n_mismatch < 20)
+			std::fprintf(stderr, "cosim check: instruction %u: the interpreter writes %0*x (%d) to %08x, the core %0*x (%d) to %08x\n",
+			             c.cur_seq, size * 2, v, size, u32(a), x.size * 2, x.value, x.size, x.addr);
+		c.n_mismatch += !c.cur_bad; c.cur_bad = true;
+	}
+}
+
+void sh2_device::cosim_shadow_step(const void *rp)
+{
+	cosim &c = *static_cast<cosim *>(m_cosim);
+	const retire_rec &r = *static_cast<const retire_rec *>(rp);
+	auto &st = *m_sh2_state;
+	c.cur_bad = false;
+	c.cur_seq = r.seq;
+	// exception steps tagged with the instruction before this one: reset (seq 0) or an interrupt
+	if (r.seq >= 1) {
+		const u32 k = r.seq - 1;
+		auto ctl = [&](std::map<u32, std::vector<std::pair<int, u32>>> &m, u32 upto) {
+			for (auto it = m.begin(); it != m.end() && it->first <= upto; it = m.erase(it))
+				for (auto &[w, v] : it->second) (w == 0 ? c.sr : w == 1 ? c.gbr : c.vbr) = v;
+		};
+		ctl(c.ctrl, k);
+		auto e = c.exc_groups.find(k);
+		if (e != c.exc_groups.end()) {
+			// one entry per interrupt: a second one accepted before the handler's first instruction
+			// issues (a higher level) is tagged with the same instruction
+			while (k > 0 && (!e->second.reads.empty() || !e->second.writes.empty())) {
+				c.cur = &e->second;
+				const unsigned level = e->second.levels.empty() ? 15 : e->second.levels.front();
+				if (!e->second.levels.empty()) e->second.levels.pop_front();
+				m_shadow = true;
+				st.r[15] -= 4;
+				write_long(st.r[15], st.sr);
+				st.r[15] -= 4;
+				write_long(st.r[15], st.pc);
+				st.sr = (st.sr & ~SH_I) | (level << 4);
+				const u32 vaddr = e->second.reads.empty() ? st.vbr : e->second.reads.front().addr;
+				st.pc = read_long(vaddr) & m_am;
+				m_shadow = false;
+				c.n_replayed_ints++;
+				if (c.cur_bad) break;
+			}
+			c.exc_groups.erase(e);
+		}
+		ctl(c.ctrl_exc, k);
+	}
+	// the instruction itself
+	auto g = c.real_groups.find(r.seq);
+	group empty;
+	c.cur = g != c.real_groups.end() ? &g->second : &empty;
+	if (st.pc != r.pc) {
+		char b[96];
+		std::snprintf(b, sizeof b, "the interpreter is at %08x", st.pc);
+		mismatch(c, r, b);
+		st.pc = r.pc;
+	}
+	const u16 opcode = m_decrypted_program->read_word(st.pc);
+	if (opcode != r.ir)
+		mismatch(c, r, "the interpreter fetches a different opcode");
+	if (st.m_delay) { st.pc = st.m_delay; st.m_delay = 0; }
+	else st.pc += 2;
+	m_shadow = true;
+	const int icount = st.icount;      // the interpreter's own cycle counts must not move time
+	execute_one(opcode);
+	st.icount = icount;
+	m_shadow = false;
+	if (!c.cur->reads.empty() || !c.cur->writes.empty())
+		mismatch(c, r, "the core made more data accesses than the interpreter");
+	if (g != c.real_groups.end()) c.real_groups.erase(g);
+	// state after it: SR/GBR/VBR from the EX writes of instructions up to this one
+	for (auto it = c.ctrl.begin(); it != c.ctrl.end() && it->first <= r.seq; it = c.ctrl.erase(it))
+		for (auto &[w, v] : it->second) (w == 0 ? c.sr : w == 1 ? c.gbr : c.vbr) = v;
+	for (int i = 0; i < 16; i++)
+		if (st.r[i] != r.r[i]) {
+			char b[96];
+			std::snprintf(b, sizeof b, "R%d interpreter %08x, core %08x", i, st.r[i], r.r[i]);
+			mismatch(c, r, b);
+			st.r[i] = r.r[i];
+			break;
+		}
+	if (st.pr != r.r[16]) { mismatch(c, r, "PR differs"); st.pr = r.r[16]; }
+	if ((st.sr & 0x3f3) != c.sr) {
+		char b[96];
+		std::snprintf(b, sizeof b, "SR interpreter %03x, core %03x", st.sr & 0x3f3, c.sr);
+		mismatch(c, r, b);
+		st.sr = (st.sr & ~0x3f3u) | c.sr;
+	}
+	if (st.gbr != c.gbr) { mismatch(c, r, "GBR differs"); st.gbr = c.gbr; }
+	if (st.vbr != c.vbr) { mismatch(c, r, "VBR differs"); st.vbr = c.vbr; }
+	c.n_checked++;
+	c.cur = nullptr;
 }
 
 void sh2_device::cosim_stats(u64 &cycles, u64 &waits, u64 &ints, u64 &refreshes)

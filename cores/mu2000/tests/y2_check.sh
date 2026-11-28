@@ -5,10 +5,13 @@
 #   1. the co-simulation (srg320's SH_core in S-MU2000 with the SH7043 bus-timing model,
 #      MU2000_COSIM=1) writes the same (size, address, data) sequence as the interpreter on the
 #      committed Y0 images and on N generated programs (tools/sh2_randprog.py, --extra 300
-#      --div1-distinct), with the BSC's reset waits (15 per CS access);
+#      --div1-distinct), with the BSC's reset waits (15 per CS access), and the lockstep check
+#      (MU2000_COSIM_CHECK=1: S-MU2000's interpreter shadows the core, fed the core's read values,
+#      and compares writes and R0-R15/PR/SR/GBR/VBR after every retired instruction) finds no
+#      mismatch;
 #   2. --firmware, with MU2000_ROM_DIR: the v2.01 firmware boots under the co-simulation to MIDI
-#      reception (S-MU2000's `piano` case, 1 s; about 4.5 minutes) and prints the boot time and
-#      the co-simulation's counters.
+#      reception and plays S-MU2000's `piano` case for 1 s under the lockstep check (about
+#      4 minutes): no mismatch; prints the boot time and the counters.
 #   y2_check.sh [N] [--firmware]       N generated programs (default 40, seeds 100..)
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,12 +27,13 @@ work="$core/out/y2check"; mkdir -p "$work"
 fail=0; ok=0
 check() {   # image stop_pc label
     "$bin/y0trace" "$1" 1000000 --stop-pc "$2" > "$work/i.trace"
-    MU2000_COSIM=1 MU2000_COSIM_CYCLES=400000 "$cbin/y0trace" "$1" 1000000 > "$work/c.trace"
+    MU2000_COSIM=1 MU2000_COSIM_CHECK=1 MU2000_COSIM_STATS=1 MU2000_COSIM_CYCLES=400000 \
+        "$cbin/y0trace" "$1" 1000000 > "$work/c.trace" 2> "$work/c.err"
     if [ "$(grep '^W' "$work/i.trace" | cut -d' ' -f3-)" = "$(grep '^W' "$work/c.trace" | cut -d' ' -f3-)" ] &&
-       [ "$(grep -c '^W' "$work/i.trace")" -gt 0 ]; then
+       [ "$(grep -c '^W' "$work/i.trace")" -gt 0 ] && grep -q ', 0 mismatches$' "$work/c.err"; then
         ok=$((ok + 1))
     else
-        echo "$3: the co-simulation's writes differ from the interpreter's"; fail=1
+        echo "$3: the co-simulation differs from the interpreter"; grep 'cosim check' "$work/c.err" | head -3; fail=1
     fi
 }
 for hex in "$here"/y0/*.hex; do
@@ -41,12 +45,13 @@ for seed in $(seq 100 $((99 + n))); do
     stop="$(python3 "$core/tools/sh2_randprog.py" gen "$seed" "$work/g.bin" --extra 300 --div1-distinct)"
     check "$work/g.bin" "$stop" "seed $seed"
 done
-echo "co-simulation writes identical to the interpreter: $ok programs"
+echo "co-simulation identical to the interpreter (writes, and state after every instruction): $ok programs"
 if [ $fw = 1 ]; then
     : "${MU2000_ROM_DIR:?set MU2000_ROM_DIR (the S-MU2000 ROM layout)}"
     python3 "$ref/tools/make_test_midi.py" "$work/midi" > /dev/null
-    MU2000_COSIM=1 MU2000_COSIM_STATS=1 SMU2000_SH2_JIT=0 SMU2000_MEG_JIT=0 \
+    MU2000_COSIM=1 MU2000_COSIM_CHECK=1 MU2000_COSIM_STATS=1 SMU2000_SH2_JIT=0 SMU2000_MEG_JIT=0 \
         "$cbin/render" "$MU2000_ROM_DIR" "$work/midi/piano.mid" "$work/piano.wav" 1.000 --single > "$work/fw.out" 2>&1
-    grep -E 'Booted|^cosim:' "$work/fw.out" || { echo "firmware did not boot"; fail=1; }
+    grep -E 'Booted|^cosim' "$work/fw.out" || { echo "firmware did not boot"; fail=1; }
+    grep -q '^cosim check: .*, 0 mismatches$' "$work/fw.out" || { echo "firmware: lockstep mismatches"; fail=1; }
 fi
 if [ $fail = 0 ]; then echo "y2_check: PASS"; else echo "y2_check: FAIL"; exit 1; fi
