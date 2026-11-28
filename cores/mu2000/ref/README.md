@@ -18,6 +18,23 @@ contains MAME's SH7043, SWP30, SCI4 and HD44780 code, also BSD-3-Clause) at
   on any tool counts, by address, PC-relative instructions in the delay slots of taken branches
   and `DIV1 Rn,Rn` (interpreter only). Neither changes anything when unused: S-MU2000's
   `piano` case keeps its PCM SHA-1 and the Y0 hashes are unchanged.
+- `patches/0003-y2-io-log.patch`: `MU2000_Y2_IOLOG=<file>` sums every CPU access to the board's
+  devices (800000-FFFFFF) and the on-chip peripherals (FFFF8000-FFFF9FFF) by address, size and
+  direction (count, first and last cycle and sample, up to 8 values); `MU2000_Y2_IOTRACE=<file>`
+  writes each such access as a line. Nothing changes when unused.
+- `patches/0004-y2-cosim-hooks.patch` and `sh2_cosim.cpp`: the co-simulation. In a tree built with
+  `SMU_COSIM_DIR` (`build.sh` does it into `build-cosim/` when Verilator is installed),
+  `MU2000_COSIM=1` runs srg320's SH_core (Verilated from `sim/sh2_cosim.sv`) in place of the
+  interpreter, with the SH7043 bus-timing model in `sh2_cosim.cpp` (plan, "Y2"). `y0trace` then
+  runs `MU2000_COSIM_CYCLES` cycles (default 100,000) and prints the writes;
+  `MU2000_COSIM_TRACE=<file>` writes the device accesses (R/W, cycle, size, address, value) and
+  `MU2000_COSIM_STATS=1` prints the counters at exit. `MU2000_COSIM_CHECK=1` adds the lockstep check:
+  the interpreter shadows the core on its own state (reads fed from the core's, writes and
+  R0-R15/PR/SR/GBR/VBR compared after every retired instruction, interrupts replayed).
+  `MU2000_COSIM_PERIPH=1` runs the SH7043 peripheral HDL (`hdl/sh2`, Verilated from
+  `sim/sh7043_periph_cosim.sv` into `out/vperiph`) beside S-MU2000's peripherals and compares
+  every read and interrupt raise (`MU2000_COSIM_PERIPH_LOG=<file>` logs its operations). Without `SMU_COSIM` the hooks are stubs and
+  nothing changes. `sh2_cosim.cpp` is GPL-2.0-or-later (it links srg320's core).
 - `sh2_pipe_model.h`: the model. A port of `SH_core`'s control logic (stage registers, stall
   and split conditions, PC and fetch, the multiplier's busy counter), clocked once per CPU
   cycle, fed with the reference's executed instructions (PC, opcode, T before it) for branch

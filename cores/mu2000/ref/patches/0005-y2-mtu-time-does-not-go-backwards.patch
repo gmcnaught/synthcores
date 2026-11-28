@@ -1,0 +1,18 @@
+diff --git a/src/mame/cpu/sh_mtu.cpp b/src/mame/cpu/sh_mtu.cpp
+index d8f87ed..1858b81 100644
+--- a/src/mame/cpu/sh_mtu.cpp
++++ b/src/mame/cpu/sh_mtu.cpp
+@@ -469,6 +469,13 @@ void sh_mtu_channel_device::update_counter(u64 cur_time)
+ 	if(!cur_time)
+ 		cur_time = m_cpu->current_cycles();
+ 
++	// synthcores MU2000 Y2: time does not go backwards. An event updates the channel at its time
++	// (the cycle's own), and a CPU access in the same cycle then asks for current_cycles(), one
++	// earlier: the unsigned delta below wrapped, stepped the counter back by one and raised every
++	// enabled compare. That update is a no-op now.
++	if(cur_time < m_last_clock_update)
++		return;
++
+ 	if(!m_channel_active) {
+ 		m_last_clock_update = cur_time;
+ 		return;

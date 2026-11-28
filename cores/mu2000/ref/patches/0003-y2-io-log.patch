@@ -1,0 +1,150 @@
+diff --git a/src/compat/membus.h b/src/compat/membus.h
+index 21553c2..00e3062 100644
+--- a/src/compat/membus.h
++++ b/src/compat/membus.h
+@@ -60,6 +60,7 @@ public:
+ 
+ 	u8 read_byte(offs_t a)
+ 	{
++		if (m_io_watch && !m_in_io && is_io(a)) { m_in_io = true; const u8 v = read_byte(a); m_io_watch(a, v, 1, false); m_in_io = false; return v; }
+ 		if (const u8 *p = fast(a)) return *p;
+ 		if (const u8 *p = find_read(a)) return *p;   // 半端に掛かった領域
+ 		if (device *d = find_dev(a)) {
+@@ -72,6 +73,7 @@ public:
+ 
+ 	u16 read_word(offs_t a)
+ 	{
++		if (m_io_watch && !m_in_io && is_io(a)) { m_in_io = true; const u16 v = read_word(a); m_io_watch(a, v, 2, false); m_in_io = false; return v; }
+ 		a &= ~1u;
+ 		if (const u8 *p = fast(a)) return u16((p[0] << 8) | p[1]);
+ 		if (const u8 *p = find_read(a)) return u16((p[0] << 8) | p[1]);
+@@ -85,6 +87,7 @@ public:
+ 
+ 	u32 read_dword(offs_t a)
+ 	{
++		if (m_io_watch && !m_in_io && is_io(a)) { m_in_io = true; const u32 v = read_dword(a); m_io_watch(a, v, 4, false); m_in_io = false; return v; }
+ 		a &= ~3u;
+ 		if (const u8 *p = fast(a))
+ 			return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+@@ -100,6 +103,7 @@ public:
+ 
+ 	void write_byte(offs_t a, u8 v)
+ 	{
++		if (m_io_watch && !m_in_io && is_io(a)) { m_in_io = true; m_io_watch(a, v, 1, true); write_byte(a, v); m_in_io = false; return; }
+ 		if (m_write_watch && !m_in_watch) { m_in_watch = true; m_write_watch(a, v, 1); write_byte(a, v); m_in_watch = false; return; }
+ 		if (u8 *p = fast_w(a)) { *p = v; return; }
+ 		if (u8 *p = find_write(a)) { *p = v; return; }
+@@ -112,6 +116,7 @@ public:
+ 
+ 	void write_word(offs_t a, u16 v)
+ 	{
++		if (m_io_watch && !m_in_io && is_io(a)) { m_in_io = true; m_io_watch(a, v, 2, true); write_word(a, v); m_in_io = false; return; }
+ 		if (m_write_watch && !m_in_watch) { m_in_watch = true; m_write_watch(a, v, 2); write_word(a, v); m_in_watch = false; return; }
+ 		a &= ~1u;
+ 		if (u8 *p = fast_w(a)) { p[0] = u8(v >> 8); p[1] = u8(v); return; }
+@@ -125,6 +130,7 @@ public:
+ 
+ 	void write_dword(offs_t a, u32 v)
+ 	{
++		if (m_io_watch && !m_in_io && is_io(a)) { m_in_io = true; m_io_watch(a, v, 4, true); write_dword(a, v); m_in_io = false; return; }
+ 		if (m_write_watch && !m_in_watch) { m_in_watch = true; m_write_watch(a, v, 4); write_dword(a, v); m_in_watch = false; return; }
+ 		a &= ~3u;
+ 		if (u8 *p = fast_w(a)) {
+@@ -145,6 +151,12 @@ public:
+ 	// synthcores MU2000 Y0: sees every CPU write as issued (address, value, size in bytes) before it
+ 	// is carried out. A dword split into two words by the fallback below is reported once.
+ 	std::function<void(offs_t, u32, int)> m_write_watch;
++
++	// synthcores MU2000 Y2: every CPU access to the board's devices (800000-FFFFFF) and the on-chip
++	// peripherals (FFFF8000-FFFF9FFF), reads and writes, as issued (address, value, size, write).
++	std::function<void(offs_t, u32, int, bool)> m_io_watch;
++	bool m_in_io = false;
++	static bool is_io(offs_t a) { return (a >= 0x800000 && a < 0x1000000) || (a >= 0xffff8000u && a < 0xffffa000u); }
+ 	bool m_in_watch = false;
+ 
+ 	// S-MU2000: SH2 の JIT が直に読み書きする熱い領域（fast() / fast_w() と同じもの）
+diff --git a/src/mu2000.cpp b/src/mu2000.cpp
+index f0516da..bc8fa92 100644
+--- a/src/mu2000.cpp
++++ b/src/mu2000.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "compat/cli_text.h"
+ #include "mu2000.h"
++#include <algorithm>
++#include <map>
+ #include "lcdfont.h"
+ #include "roms_dir.h"
+ 
+@@ -1104,9 +1106,51 @@ void mu2000::build_bus()
+ 		m_bus.add_device(d);
+ 	}
+ 
++	// synthcores MU2000 Y2: MU2000_Y2_IOLOG=<file> sums the CPU's accesses to the board's devices and
++	// the on-chip peripherals by (address, size, read/write): count, first and last CPU cycle and
++	// sample, and up to 8 distinct values; written when the machine is destroyed.
++	// MU2000_Y2_IOTRACE=<file> writes every such access as a line (cycle, R/W, size, address, value).
++	if (const char *lp = std::getenv("MU2000_Y2_IOLOG"); lp && *lp) {
++		m_y2_iolog = std::make_shared<y2_iolog>();
++		m_y2_iolog->path = lp;
++	}
++	if (const char *tp = std::getenv("MU2000_Y2_IOTRACE"); tp && *tp && !m_y2_iotrace)
++		m_y2_iotrace = std::fopen(tp, "w");
++	if (m_y2_iolog || m_y2_iotrace) {
++		m_bus.m_io_watch = [this](offs_t a, u32 v, int size, bool w) {
++			const u64 now = m_cpu->total_cycles();
++			if (m_y2_iotrace)
++				std::fprintf(m_y2_iotrace, "%llu %c%d %08x %x\n", (unsigned long long)now, w ? 'W' : 'R', size, u32(a), v);
++			if (m_y2_iolog) {
++				y2_iolog::entry &e = m_y2_iolog->m[(u64(a) << 8) | (u64(size) << 1) | (w ? 1 : 0)];
++				if (!e.n) { e.first = now; e.first_s = trace_sample(); }
++				e.n++; e.last = now; e.last_s = trace_sample();
++				if (e.vals.size() < 8 && std::find(e.vals.begin(), e.vals.end(), v) == e.vals.end())
++					e.vals.push_back(v);
++			}
++		};
++	}
++
+ 	m_cpu->set_program_bus(&m_bus);
+ }
+ 
++mu2000::y2_iolog::~y2_iolog()
++{
++	std::FILE *f = std::fopen(path.c_str(), "w");
++	if (!f)
++		return;
++	std::fprintf(f, "# addr size rw count first_cycle last_cycle first_sample last_sample values\n");
++	for (const auto &[k, e] : m) {
++		std::fprintf(f, "%08x %d %c %llu %llu %llu %llu %llu", u32(k >> 8), int((k >> 1) & 7), (k & 1) ? 'W' : 'R',
++		             (unsigned long long)e.n, (unsigned long long)e.first, (unsigned long long)e.last,
++		             (unsigned long long)e.first_s, (unsigned long long)e.last_s);
++		for (u32 v : e.vals)
++			std::fprintf(f, " %x", v);
++		std::fprintf(f, "\n");
++	}
++	std::fclose(f);
++}
++
+ 
+ // ポート E は LCD の 8bit バス。上位バイトがデータ、下位が制御線。
+ // MAME の mu500_state::pe_r / pe_w と同じ形にしてある
+diff --git a/src/mu2000.h b/src/mu2000.h
+index ae26dc3..e776176 100644
+--- a/src/mu2000.h
++++ b/src/mu2000.h
+@@ -1367,6 +1367,15 @@ private:
+ 	void        led_blink(u64 at);
+ 	swp_watch_fn m_swp_watch;
+ 	std::FILE  *m_swp_trace = nullptr;
++	// synthcores MU2000 Y2: device and on-chip peripheral access log (build_bus)
++	struct y2_iolog {
++		struct entry { u64 n = 0, first = 0, last = 0, first_s = 0, last_s = 0; std::vector<u32> vals; };
++		std::map<u64, entry> m;
++		std::string path;
++		~y2_iolog();
++	};
++	std::shared_ptr<y2_iolog> m_y2_iolog;
++	std::FILE *m_y2_iotrace = nullptr;
+ 	bool        m_swp_trace_reads = false;
+ 
+ 	// 44.1kHz 1 サンプルあたりの CPU サイクル。端数は繰り越す
