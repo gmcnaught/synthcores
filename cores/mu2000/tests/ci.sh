@@ -8,7 +8,11 @@
 #       with every voice record checked after every sample. tests/y3/expected.txt pins each
 #       stimulus's hash and the reference's output hash, so a change in the generator or the
 #       reference shows as such.
-# Needs cmake, a C++20 compiler, Verilator 5; ninja optional.
+#   y1: srg320's SH-2 (sim/sh2_bench, Verilator) runs the y0 images and the delay-slot test
+#       (tools/sh2_slotpc.py); each trace (state after every instruction, every write, retire and
+#       write cycles) hashes to the reference's with the pipeline model, y0trace --pipe
+#       (tests/y1/expected.txt, from tests/y1_check.sh, local).
+# Needs cmake, python3, a C++20 compiler, Verilator 5; ninja optional.
 # Prints "mu2000 ci: N passed, N failed"; exits 1 on any failure.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,6 +49,29 @@ y0() {
     return $ok
 }
 
+y1() {
+    local work bench ok=0 hex seed stop
+    work="$(mktemp -d)"
+    bench="$("$core/sim/build_sh2_bench.sh" 2>"$work/build.log")" || { cat "$work/build.log"; rm -rf "$work"; return 1; }
+    y1_one() {   # NAME IMAGE STOP
+        local line
+        "$bench" "$2" 1000000 --stop-pc "$3" > "$work/$1.hdl" || return 1
+        line="$1 $3 $(grep -c '^I' "$work/$1.hdl") $(grep -c '^W' "$work/$1.hdl") $(sha < "$work/$1.hdl")"
+        grep -qx "$line" "$here/y1/expected.txt" || { echo "  $line not in tests/y1/expected.txt"; return 1; }
+    }
+    for hex in "$here"/y0/*.hex; do
+        seed="$(basename "$hex" .hex)"
+        stop="$(python3 "$core/tools/sh2_randprog.py" gen "$seed" "$work/$seed.bin" --extra 100)"
+        if y1_one "$seed" "$work/$seed.bin" "$stop"; then echo "y1 SH-2 $seed: identical"
+        else echo "y1 SH-2 $seed: differs"; ok=1; fi
+    done
+    stop="$(python3 "$core/tools/sh2_slotpc.py" "$work/slot.bin")"
+    if y1_one slot "$work/slot.bin" "$stop"; then echo "y1 SH-2 slot: identical"
+    else echo "y1 SH-2 slot: differs"; ok=1; fi
+    rm -rf "$work"
+    return $ok
+}
+
 # RECORD=1 rewrites tests/y3/expected.txt from this run (after checking the HDL)
 y3() {
     local d="$out/y3ci" ok=0 seed secs want_stim want_ref got_stim got_ref
@@ -76,6 +103,7 @@ y3() {
 }
 
 step y0 y0
+step y1 y1
 if cmake -Wno-dev -S "$core/sim" -B "$out" "${gen[@]}" -DCMAKE_BUILD_TYPE=Release >/dev/null &&
    cmake --build "$out" -j "$jobs" --target swp30_bench swp30_replay >/dev/null; then
     step y3 y3

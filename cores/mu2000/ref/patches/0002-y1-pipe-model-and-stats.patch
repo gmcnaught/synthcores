@@ -1,0 +1,209 @@
+diff --git a/src/mu2000.cpp b/src/mu2000.cpp
+index 353948e..f0516da 100644
+--- a/src/mu2000.cpp
++++ b/src/mu2000.cpp
+@@ -107,6 +107,30 @@ mu2000::mu2000()
+ 	// synthcores MU2000 Y0
+ 	if (const char *p = std::getenv("MU2000_Y0_LOG"); p && *p)
+ 		m_y0_log = std::fopen(p, "w");
++	// synthcores MU2000 Y1: instruction statistics (MU2000_Y1_STATS=<file>), with the interpreter
++	if (const char *p = std::getenv("MU2000_Y1_STATS"); p && *p) {
++		setenv("SMU2000_SH2_JIT", "0", 1);
++		m_y1_stats = std::fopen(p, "w");
++		m_cpu->m_retire_hook = &mu2000::y1_retire;
++		m_cpu->m_retire_ctx = this;
++	}
++}
++
++// synthcores MU2000 Y1: counts, per program address, the instructions in the delay slot of a
++// taken delayed branch that use PC-relative addressing (MOV.W/MOV.L @(disp,PC), MOVA), and every
++// DIV1 Rn,Rn (Rm = Rn). Written out when the machine is destroyed.
++void mu2000::y1_retire(void *p, sh_common_execution &cpu, u32 pc, u16 op)
++{
++	mu2000 &m = *static_cast<mu2000 *>(p);
++	m.m_y1_insts++;
++	if (m.m_y1_in_slot) {
++		m.m_y1_slots++;
++		if ((op & 0xf000) == 0x9000 || (op & 0xf000) == 0xd000 || (op & 0xff00) == 0xc700)
++			m.m_y1_slot_pcrel[pc]++;
++	}
++	if ((op & 0xf00f) == 0x3004 && ((op >> 8) & 15) == ((op >> 4) & 15))
++		m.m_y1_div1_same[pc]++;
++	m.m_y1_in_slot = cpu.m_sh2_state->m_delay != 0;
+ }
+ 
+ // synthcores MU2000 Y0: one line per SWP30 register access.
+@@ -303,6 +327,15 @@ mu2000::~mu2000()
+ 	g_live_instances--;
+ 	if (m_y0_log)
+ 		std::fclose(m_y0_log);
++	if (m_y1_stats) {
++		std::fprintf(m_y1_stats, "instructions %llu\ndelay slots of taken branches %llu\n",
++		             (unsigned long long)m_y1_insts, (unsigned long long)m_y1_slots);
++		for (auto &[pc, n] : m_y1_slot_pcrel)
++			std::fprintf(m_y1_stats, "slot pc-relative %08x %llu\n", pc, (unsigned long long)n);
++		for (auto &[pc, n] : m_y1_div1_same)
++			std::fprintf(m_y1_stats, "div1 same %08x %llu\n", pc, (unsigned long long)n);
++		std::fclose(m_y1_stats);
++	}
+ }
+ 
+ // スレーブを別スレッドで回すのは、動いている台数が少ないときだけ。
+diff --git a/src/mu2000.h b/src/mu2000.h
+index f118e4c..ae26dc3 100644
+--- a/src/mu2000.h
++++ b/src/mu2000.h
+@@ -619,6 +619,12 @@ public:
+ 	// and every sample's outputs. Null when unused
+ 	std::FILE      *m_y0_log = nullptr;
+ 	void y0_swp(bool master, char rw, u32 reg, u16 v);
++	// synthcores MU2000 Y1: instruction statistics (MU2000_Y1_STATS=<file>)
++	std::FILE      *m_y1_stats = nullptr;
++	u64             m_y1_insts = 0, m_y1_slots = 0;
++	bool            m_y1_in_slot = false;
++	std::map<u32, u64> m_y1_slot_pcrel, m_y1_div1_same;
++	static void y1_retire(void *p, sh_common_execution &cpu, u32 pc, u16 op);
+ 	swp30_device   &swpm() { return m_swpm; }
+ 
+ 	// S-MU2000: エフェクトを C++ で鳴らす軽量モード（doc/native-dsp.md）。
+diff --git a/src/y0trace.cpp b/src/y0trace.cpp
+index 241b83c..7051b04 100644
+--- a/src/y0trace.cpp
++++ b/src/y0trace.cpp
+@@ -12,13 +12,23 @@
+ //   y0trace <image> <max instructions> [--stop-pc <hex>]
+ //
+ // The run ends after <max instructions> or when the instruction at --stop-pc retires.
++//
++// synthcores MU2000 Y1: --pipe <decode table> times the run with the pipeline model of
++// srg320's SH-2 (sh2_pipe_model.h, copied in by cores/mu2000/ref/build.sh; the table from
++// cores/mu2000/tools/sh2_decode): the cycle field of each I line is then the model's retire
++// cycle and that of each W line the model's write cycle, counted in CPU cycles from the
++// release of reset, as the HDL bench counts them. The reference still executes as before; only
++// the cycle fields change.
+ 
+ #include "mu2000.h"
++#include "sh2_pipe_model.h"
+ 
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
++#include <map>
++#include <memory>
+ #include <vector>
+ 
+ namespace {
+@@ -28,12 +38,51 @@ struct ctx {
+ 	u64 count = 0;
+ 	u32 stop_pc = ~0u;
+ 	bool stop = false;
++	// --pipe
++	sh2pipe::model *pipe = nullptr;
++	std::vector<sh2pipe::record> recs;
++	std::vector<std::string> lines;                 // I line without its cycle, per record
++	std::vector<std::vector<std::string>> wlines;   // W lines (without cycle) before each record
++	std::vector<std::string> pending;
++	std::map<u64, std::vector<u64>> wcyc;
++	bool t = false;
+ };
+ 
++void pipe_retire(ctx &c, u64 seq, u64 cyc)
++{
++	const auto &wc = c.wcyc[seq];
++	const auto &wl = c.wlines[seq - 1];
++	for (size_t j = 0; j < wl.size(); j++)
++		std::fprintf(c.out, "W %llu%s\n", (unsigned long long)(j < wc.size() ? wc[j] : 0), wl[j].c_str());
++	std::fprintf(c.out, "%s %llu\n", c.lines[seq - 1].c_str(), (unsigned long long)cyc);
++	c.wcyc.erase(seq);
++	if (c.recs[seq - 1].pc == c.stop_pc)
++		c.stop = true;
++}
++
+ void retire(void *p, sh_common_execution &cpu, u32 pc, u16 op)
+ {
+ 	ctx &c = *static_cast<ctx *>(p);
+ 	const auto &s = *cpu.m_sh2_state;
++	if (c.pipe) {
++		char b[256];
++		int n = std::snprintf(b, sizeof b, "I %08x %04x", pc, op);
++		for (int i = 0; i < 16; i++)
++			n += std::snprintf(b + n, sizeof b - n, " %08x", s.r[i]);
++		std::snprintf(b + n, sizeof b - n, " %08x %08x %08x %08x %08x %08x", s.sr, s.gbr, s.vbr, s.pr, s.mach, s.macl);
++		c.recs.push_back({pc, op, c.t});
++		c.t = s.sr & 1;
++		c.lines.push_back(b);
++		c.wlines.push_back(std::move(c.pending));
++		c.pending.clear();
++		c.count++;
++		while (!c.stop && c.pipe->step())
++			if (!c.pipe->error.empty()) {
++				std::fprintf(stderr, "%s\n", c.pipe->error.c_str());
++				std::exit(1);
++			}
++		return;
++	}
+ 	std::fprintf(c.out, "I %08x %04x", pc, op);
+ 	for (int i = 0; i < 16; i++)
+ 		std::fprintf(c.out, " %08x", s.r[i]);
+@@ -51,14 +100,17 @@ int main(int argc, char **argv)
+ 	// The interpreter only: the JIT path does not call the retire hook
+ 	setenv("SMU2000_SH2_JIT", "0", 1);
+ 	if (argc < 3) {
+-		std::fprintf(stderr, "usage: y0trace <image> <max instructions> [--stop-pc <hex>]\n");
++		std::fprintf(stderr, "usage: y0trace <image> <max instructions> [--stop-pc <hex>] [--pipe <decode table>]\n");
+ 		return 2;
+ 	}
+ 	ctx c;
+ 	const u64 max = std::strtoull(argv[2], nullptr, 0);
++	const char *table = nullptr;
+ 	for (int i = 3; i < argc; i++) {
+ 		if (!std::strcmp(argv[i], "--stop-pc") && i + 1 < argc)
+ 			c.stop_pc = u32(std::strtoul(argv[++i], nullptr, 16));
++		else if (!std::strcmp(argv[i], "--pipe") && i + 1 < argc)
++			table = argv[++i];
+ 		else {
+ 			std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
+ 			return 2;
+@@ -86,12 +138,40 @@ int main(int argc, char **argv)
+ 	sh7043a_device &cpu = mu.cpu();
+ 	cpu.m_retire_hook = &retire;
+ 	cpu.m_retire_ctx = &c;
++	sh2pipe::decode_table dt;
++	std::unique_ptr<sh2pipe::model> pipe;
++	if (table) {
++		std::string err;
++		if (!dt.load(table, err)) {
++			std::fprintf(stderr, "%s\n", err.c_str());
++			return 1;
++		}
++		pipe = std::make_unique<sh2pipe::model>(dt);
++		pipe->fetch = [&rom](u32 a) -> u32 {
++			a &= ~3u;
++			return a + 3 < rom.size() ? u32(rom[a]) << 24 | u32(rom[a + 1]) << 16 | u32(rom[a + 2]) << 8 | rom[a + 3] : 0;
++		};
++		pipe->rec = [&c](u64 k) -> const sh2pipe::record * { return k >= 1 && k <= c.recs.size() ? &c.recs[k - 1] : nullptr; };
++		pipe->on_retire = [&c](u64 k, u64 cyc) { pipe_retire(c, k, cyc); };
++		pipe->on_write = [&c](u64 k, u64 cyc, u32) { c.wcyc[k].push_back(cyc); };
++		c.pipe = pipe.get();
++	}
+ 	mu.bus().m_write_watch = [&c, &cpu](offs_t a, u32 v, int size) {
+ 		const u32 mask = size == 1 ? 0xffu : size == 2 ? 0xffffu : 0xffffffffu;
++		if (c.pipe) {
++			char b[64];
++			std::snprintf(b, sizeof b, " %d %08x %0*x", size, u32(a) & ~u32(size - 1), size * 2, v & mask);
++			c.pending.push_back(b);
++			return;
++		}
+ 		std::fprintf(c.out, "W %llu %d %08x %0*x\n", (unsigned long long)cpu.total_cycles(), size,
+ 		             u32(a) & ~u32(size - 1), size * 2, v & mask);
+ 	};
+-	while (c.count < max && !c.stop)
++	// with --pipe the reference runs ahead of the model; it stops when the model retires the
++	// stop PC (max still counts the reference's instructions, plus room for the run-ahead)
++	while (c.count < max + (c.pipe ? 16 : 0) && !c.stop)
+ 		mu.run_cycles(1);
++	if (c.pipe && c.pipe->bus_di_from_ma)
++		std::fprintf(stderr, "note: the model latched a fetch word while MA held the bus\n");
+ 	return 0;
+ }

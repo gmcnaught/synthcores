@@ -3,7 +3,8 @@
 """Random SH-2 test programs for the MU2000 Y0 reference and the Y1 comparison.
 
 Usage:
-  sh2_randprog.py gen SEED OUT.bin [--extra N]     write a program image; prints its stop PC
+  sh2_randprog.py gen SEED OUT.bin [--extra N] [--div1-distinct]
+                                                    write a program image; prints its stop PC
   sh2_randprog.py coverage REF_DIR TRACE...         opcodes retired in y0trace traces, by the
                                                     reference's own decoder (REF_DIR/src/mame/cpu)
 
@@ -165,8 +166,9 @@ MEMORY = ("st", "dec", "ld", "inc", "tas", "r0", "dst", "dld", "d0", "g", "mac")
 
 
 class Gen:
-    def __init__(self, seed):
+    def __init__(self, seed, div1_distinct=False):
         self.r = random.Random(seed)
+        self.div1_distinct = div1_distinct
         self.a = Asm()
         self.nlab = 0
 
@@ -191,6 +193,8 @@ class Gen:
         op, kind = F[name]
         r, a = self.r, self.a
         n, m = self.reg(), self.reg(0, 15)
+        if name == "DIV1" and self.div1_distinct and m == n:
+            m = self.reg(0, 15, avoid=(n,))    # Y1: DIV1 Rn,Rn differs by design (plan, Y1)
         if kind in ("nm", "nmr"):
             return self.put(op | n << 8 | m << 4, slot_setup)
         if kind in ("n", "nn"):
@@ -402,12 +406,14 @@ def main():
     g.add_argument("seed", type=int)
     g.add_argument("out")
     g.add_argument("--extra", type=int, default=150)
+    g.add_argument("--div1-distinct", action="store_true",
+                   help="never DIV1 Rn,Rn (MAME and srg320 differ there; see the plan's Y1 row)")
     c = sp.add_parser("coverage")
     c.add_argument("ref")
     c.add_argument("traces", nargs="+")
     args = ap.parse_args()
     if args.cmd == "gen":
-        img, stop = Gen(args.seed).program(args.extra)
+        img, stop = Gen(args.seed, args.div1_distinct).program(args.extra)
         Path(args.out).write_bytes(img)
         print("%06x" % stop)
         return
