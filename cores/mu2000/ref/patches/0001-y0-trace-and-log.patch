@@ -1,0 +1,317 @@
+diff --git a/Makefile b/Makefile
+index 6e43268..a9ea250 100644
+--- a/Makefile
++++ b/Makefile
+@@ -413,6 +413,14 @@ $(BUILD)/render$(EXE): $(OBJS) $(BUILD)/src/mu2000.o $(BUILD)/src/smf.o $(BUILD)
+ 	@mkdir -p $(dir $@)
+ 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
+ 
++# synthcores MU2000 Y0: test-ROM tracer (src/y0trace.cpp). `make y0` builds it and render
++.PHONY: y0
++y0: $(BUILD)/y0trace$(EXE) $(BUILD)/render$(EXE)
++
++$(BUILD)/y0trace$(EXE): $(OBJS) $(BUILD)/src/mu2000.o $(BUILD)/src/smf.o $(BUILD)/src/y0trace.o
++	@mkdir -p $(dir $@)
++	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
++
+ # samptest はサンプリング（録音して試聴する）が一回りするかを確かめる
+ $(BUILD)/samptest$(EXE): $(OBJS) $(BUILD)/src/mu2000.o $(BUILD)/src/samptest.o
+ 	@mkdir -p $(dir $@)
+diff --git a/src/compat/membus.h b/src/compat/membus.h
+index 8351653..21553c2 100644
+--- a/src/compat/membus.h
++++ b/src/compat/membus.h
+@@ -100,6 +100,7 @@ public:
+ 
+ 	void write_byte(offs_t a, u8 v)
+ 	{
++		if (m_write_watch && !m_in_watch) { m_in_watch = true; m_write_watch(a, v, 1); write_byte(a, v); m_in_watch = false; return; }
+ 		if (u8 *p = fast_w(a)) { *p = v; return; }
+ 		if (u8 *p = find_write(a)) { *p = v; return; }
+ 		if (device *d = find_dev(a)) {
+@@ -111,6 +112,7 @@ public:
+ 
+ 	void write_word(offs_t a, u16 v)
+ 	{
++		if (m_write_watch && !m_in_watch) { m_in_watch = true; m_write_watch(a, v, 2); write_word(a, v); m_in_watch = false; return; }
+ 		a &= ~1u;
+ 		if (u8 *p = fast_w(a)) { p[0] = u8(v >> 8); p[1] = u8(v); return; }
+ 		if (u8 *p = find_write(a)) { p[0] = u8(v >> 8); p[1] = u8(v); return; }
+@@ -123,6 +125,7 @@ public:
+ 
+ 	void write_dword(offs_t a, u32 v)
+ 	{
++		if (m_write_watch && !m_in_watch) { m_in_watch = true; m_write_watch(a, v, 4); write_dword(a, v); m_in_watch = false; return; }
+ 		a &= ~3u;
+ 		if (u8 *p = fast_w(a)) {
+ 			p[0] = u8(v >> 24); p[1] = u8(v >> 16); p[2] = u8(v >> 8); p[3] = u8(v);
+@@ -139,6 +142,11 @@ public:
+ 		write_word(a + 2, u16(v));
+ 	}
+ 
++	// synthcores MU2000 Y0: sees every CPU write as issued (address, value, size in bytes) before it
++	// is carried out. A dword split into two words by the fallback below is reported once.
++	std::function<void(offs_t, u32, int)> m_write_watch;
++	bool m_in_watch = false;
++
+ 	// S-MU2000: SH2 の JIT が直に読み書きする熱い領域（fast() / fast_w() と同じもの）
+ 	const u8 *hot_rom() const { return m_hot_r; }
+ 	u32 hot_rom_end() const { return m_hot_r_end; }
+diff --git a/src/mame/cpu/sh.h b/src/mame/cpu/sh.h
+index 469e405..3b34e8d 100644
+--- a/src/mame/cpu/sh.h
++++ b/src/mame/cpu/sh.h
+@@ -165,6 +165,11 @@ public:
+ 	// 呼び出し元を辿るため（調べもの用）
+ 	u32 pr() const { return m_sh2_state->pr; }
+ 
++	// synthcores MU2000 Y0: called after every interpreted instruction (pc = its address,
++	// op = its opcode), with the state after it. Null when unused. The JIT path does not call it.
++	void (*m_retire_hook)(void *ctx, sh_common_execution &cpu, u32 pc, u16 op) = nullptr;
++	void *m_retire_ctx = nullptr;
++
+ 	// 移植の突き合わせ用。レジスタの状態を 1 つの値に畳む（安い方）
+ 	u64 regs_hash() const
+ 	{
+diff --git a/src/mame/cpu/sh2.cpp b/src/mame/cpu/sh2.cpp
+index 726db73..d897709 100644
+--- a/src/mame/cpu/sh2.cpp
++++ b/src/mame/cpu/sh2.cpp
+@@ -269,6 +269,7 @@ void sh2_device::execute_run()
+ 		if (jit_trace_on())
+ 			jit_trace(this);
+ 
++		const uint32_t y0_pc = m_sh2_state->pc;   // synthcores MU2000 Y0: address of this instruction
+ 		const uint16_t opcode = m_decrypted_program->read_word(m_sh2_state->pc >= 0x40000000 ? m_sh2_state->pc : m_sh2_state->pc & m_am);
+ 
+ 		if (m_sh2_state->m_delay)
+@@ -287,6 +288,8 @@ void sh2_device::execute_run()
+ 			m_test_irq = 0;
+ 		}
+ 		m_sh2_state->icount--;
++		if (m_retire_hook)
++			m_retire_hook(m_retire_ctx, *this, y0_pc, opcode);
+ 	} while (m_sh2_state->icount > 0);
+ }
+ 
+diff --git a/src/mu2000.cpp b/src/mu2000.cpp
+index bfaa708..353948e 100644
+--- a/src/mu2000.cpp
++++ b/src/mu2000.cpp
+@@ -103,6 +103,18 @@ mu2000::mu2000()
+ 	m_swps.m_meg_tap_ctx = &m_scope_ctx[1];
+ 
+ 	build_bus();
++
++	// synthcores MU2000 Y0
++	if (const char *p = std::getenv("MU2000_Y0_LOG"); p && *p)
++		m_y0_log = std::fopen(p, "w");
++}
++
++// synthcores MU2000 Y0: one line per SWP30 register access.
++//   S <M|S> <R|W> <register, hex> <value, hex> <sample index> <CPU cycle>
++void mu2000::y0_swp(bool master, char rw, u32 reg, u16 v)
++{
++	std::fprintf(m_y0_log, "S %c %c %04x %04x %llu %llu\n", master ? 'M' : 'S', rw, reg, v,
++	             (unsigned long long)trace_sample(), (unsigned long long)m_cpu->total_cycles());
+ }
+ 
+ // ---- パートの音（画面のスペクトラム用）
+@@ -289,6 +301,8 @@ mu2000::~mu2000()
+ {
+ 	set_threaded(false);
+ 	g_live_instances--;
++	if (m_y0_log)
++		std::fclose(m_y0_log);
+ }
+ 
+ // スレーブを別スレッドで回すのは、動いている台数が少ないときだけ。
+@@ -910,6 +924,8 @@ void mu2000::build_bus()
+ 		d.end   = base + 0x1fff;
+ 		d.r16 = [this, &dev, base](offs_t a) {
+ 			const u16 v = dev.read16((a - base) >> 1);
++			if (m_y0_log)
++				y0_swp(base == 0x800000, 'R', (a - base) >> 1, v);
+ 			if (m_swp_trace && m_swp_trace_reads)
+ 				std::fprintf(m_swp_trace, "R %08x %04x %04x  pc=%08x  t=%.6f s=%llu\n", base, (a - base) >> 1, v, m_cpu->pc(), double(m_cpu->total_cycles()) / 28000000.0, (unsigned long long)trace_sample());
+ 			return v;
+@@ -920,13 +936,18 @@ void mu2000::build_bus()
+ 			m_swp_w8++;
+ 			const offs_t reg = (a - base) >> 1;
+ 			const u16 old = dev.read16(reg);
+-			dev.write16(reg, (a & 1) ? u16((old & 0xff00) | v)
+-			                         : u16((old & 0x00ff) | (u16(v) << 8)));
++			const u16 nv = (a & 1) ? u16((old & 0xff00) | v) : u16((old & 0x00ff) | (u16(v) << 8));
++			if (m_y0_log)
++				y0_swp(base == 0x800000, 'W', reg, nv);
++			dev.write16(reg, nv);
+ 			hold(reg);
+ 		};
+ 		d.r8 = [this, &dev, base](offs_t a) {
+ 			m_swp_r8++;
+-			return u8(dev.read16((a - base) >> 1) >> ((a & 1) ? 0 : 8));
++			const u16 v16 = dev.read16((a - base) >> 1);
++			if (m_y0_log)
++				y0_swp(base == 0x800000, 'R', (a - base) >> 1, v16);
++			return u8(v16 >> ((a & 1) ? 0 : 8));
+ 		};
+ 		d.w32 = [this, &dev, base, hold](offs_t a, u32 v) {
+ 			m_swp_w32++;
+@@ -949,6 +970,10 @@ void mu2000::build_bus()
+ 			}
+ 			note_fw_swp(base == 0x800000, reg, u16(v >> 16));
+ 			note_fw_swp(base == 0x800000, reg + 1, u16(v));
++			if (m_y0_log) {
++				y0_swp(base == 0x800000, 'W', reg, u16(v >> 16));
++				y0_swp(base == 0x800000, 'W', reg + 1, u16(v));
++			}
+ 			dev.write16(reg, u16(v >> 16));
+ 			dev.write16(reg + 1, u16(v));
+ 			hold(reg);
+@@ -963,6 +988,8 @@ void mu2000::build_bus()
+ 			if (m_traj_rec && base == 0x800000)
+ 				traj_watch((a - base) >> 1, v);
+ 			note_fw_swp(base == 0x800000, (a - base) >> 1, v);
++			if (m_y0_log)
++				y0_swp(base == 0x800000, 'W', (a - base) >> 1, v);
+ 			dev.write16((a - base) >> 1, v);
+ 			hold((a - base) >> 1);
+ 		};
+@@ -4364,6 +4391,17 @@ void mu2000::run_sample(s32 &left, s32 &right)
+ 	// 目盛りは 16bit を 8bit 上げた 24bit にしている（実機の入力の大きさとはまだ突き合わせていない）
+ 	m_swps.set_meli(6, m_ad_in[0] * 256);
+ 	m_swps.set_meli(7, m_ad_in[1] * 256);
++	// synthcores MU2000 Y0: one line per sample.
++	//   O <sample index> <master L> <master R> <slave L> <slave R> | slave melo 0-13 | master melo 0-5,8,9
++	if (m_y0_log) {
++		std::fprintf(m_y0_log, "O %llu %d %d %d %d |", (unsigned long long)trace_sample(), lm, rm, ls, rs);
++		for (int i = 0; i < 14; i++)
++			std::fprintf(m_y0_log, " %d", m_swps.melo(i));
++		std::fprintf(m_y0_log, " |");
++		for (int i : TO_SLAVE)
++			std::fprintf(m_y0_log, " %d", m_swpm.melo(i));
++		std::fprintf(m_y0_log, "\n");
++	}
+ 	// レベルメーター用の検波（AN0 / AN2）
+ 	for (int i = 0; i < 2; i++) {
+ 		const s32 a = std::min(std::abs(m_ad_in[i]), 32767);
+diff --git a/src/mu2000.h b/src/mu2000.h
+index ba9011a..f118e4c 100644
+--- a/src/mu2000.h
++++ b/src/mu2000.h
+@@ -613,6 +613,12 @@ public:
+ 	void part_scope_read(int part, float *out, size_t n) const;
+ 
+ 	sh7043a_device &cpu()  { return *m_cpu; }
++	// synthcores MU2000 Y0: the CPU's bus, for the test-ROM tracer (y0trace.cpp)
++	mem_bus        &bus()  { return m_bus; }
++	// synthcores MU2000 Y0: firmware log (MU2000_Y0_LOG=<file>): every SWP30 register access
++	// and every sample's outputs. Null when unused
++	std::FILE      *m_y0_log = nullptr;
++	void y0_swp(bool master, char rw, u32 reg, u16 v);
+ 	swp30_device   &swpm() { return m_swpm; }
+ 
+ 	// S-MU2000: エフェクトを C++ で鳴らす軽量モード（doc/native-dsp.md）。
+diff --git a/src/y0trace.cpp b/src/y0trace.cpp
+new file mode 100644
+index 0000000..241b83c
+--- /dev/null
++++ b/src/y0trace.cpp
+@@ -0,0 +1,97 @@
++// license:BSD-3-Clause
++//
++// synthcores MU2000 Y0: test-ROM mode. Runs a raw SH-2 program image on the MU2000 board
++// (SH7043A, the MU2000 memory map: the image is the program ROM at 000000, work RAM at
++// 400000-43FFFF, DRAM at 01000000) with the interpreter, and prints one line per record:
++//
++//   I <pc> <opcode> R0..R15 SR GBR VBR PR MACH MACL <cycle>      after each retired instruction
++//   W <cycle> <size 1|2|4> <address> <data>                       each CPU write, as issued
++//
++// Numbers are hex except the cycles (decimal, the reference's total_cycles at that point).
++//
++//   y0trace <image> <max instructions> [--stop-pc <hex>]
++//
++// The run ends after <max instructions> or when the instruction at --stop-pc retires.
++
++#include "mu2000.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace {
++
++struct ctx {
++	std::FILE *out = stdout;
++	u64 count = 0;
++	u32 stop_pc = ~0u;
++	bool stop = false;
++};
++
++void retire(void *p, sh_common_execution &cpu, u32 pc, u16 op)
++{
++	ctx &c = *static_cast<ctx *>(p);
++	const auto &s = *cpu.m_sh2_state;
++	std::fprintf(c.out, "I %08x %04x", pc, op);
++	for (int i = 0; i < 16; i++)
++		std::fprintf(c.out, " %08x", s.r[i]);
++	std::fprintf(c.out, " %08x %08x %08x %08x %08x %08x %llu\n", s.sr, s.gbr, s.vbr, s.pr, s.mach, s.macl,
++	             (unsigned long long)cpu.total_cycles());
++	c.count++;
++	if (pc == c.stop_pc)
++		c.stop = true;
++}
++
++} // namespace
++
++int main(int argc, char **argv)
++{
++	// The interpreter only: the JIT path does not call the retire hook
++	setenv("SMU2000_SH2_JIT", "0", 1);
++	if (argc < 3) {
++		std::fprintf(stderr, "usage: y0trace <image> <max instructions> [--stop-pc <hex>]\n");
++		return 2;
++	}
++	ctx c;
++	const u64 max = std::strtoull(argv[2], nullptr, 0);
++	for (int i = 3; i < argc; i++) {
++		if (!std::strcmp(argv[i], "--stop-pc") && i + 1 < argc)
++			c.stop_pc = u32(std::strtoul(argv[++i], nullptr, 16));
++		else {
++			std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
++			return 2;
++		}
++	}
++	std::FILE *f = std::fopen(argv[1], "rb");
++	if (!f) {
++		std::fprintf(stderr, "cannot open %s\n", argv[1]);
++		return 1;
++	}
++	std::vector<u8> rom(0x400000, 0);
++	const size_t n = std::fread(rom.data(), 1, rom.size(), f);
++	std::fclose(f);
++	if (!n) {
++		std::fprintf(stderr, "empty image\n");
++		return 1;
++	}
++
++	mu2000 mu;
++	if (!mu.load_program_data(rom.data(), rom.size())) {
++		std::fprintf(stderr, "%s\n", mu.error().c_str());
++		return 1;
++	}
++	mu.reset();
++	sh7043a_device &cpu = mu.cpu();
++	cpu.m_retire_hook = &retire;
++	cpu.m_retire_ctx = &c;
++	mu.bus().m_write_watch = [&c, &cpu](offs_t a, u32 v, int size) {
++		const u32 mask = size == 1 ? 0xffu : size == 2 ? 0xffffu : 0xffffffffu;
++		std::fprintf(c.out, "W %llu %d %08x %0*x\n", (unsigned long long)cpu.total_cycles(), size,
++		             u32(a) & ~u32(size - 1), size * 2, v & mask);
++	};
++	while (c.count < max && !c.stop)
++		mu.run_cycles(1);
++	return 0;
++}

@@ -18,8 +18,8 @@ package swp30_pkg;
         logic [31:0] pos, pos_dec;
         logic [15:0] ds0, ds1, ds2, ds3;
         logic [31:0] dpcm_pos, dpcm_delta;
-        logic        first, ft_active, done;
-        logic [15:0] last;
+        logic        first_smp, ft_active, done;
+        logic [15:0] last_smp;
         // filter block
         logic [31:0] p1_1, p1_2;
         logic [15:0] p2;
@@ -91,11 +91,16 @@ package swp30_pkg;
         return (a[10:0] != 0) ? {5'd0, a[10:0], 16'd0} : -32'sh8000000;
     endfunction
 
+    // x * k for a 4-bit k, 32-bit wrap, as shifts and adds (no DSP block for a 4-bit factor)
+    function automatic logic [31:0] mul4(input logic [31:0] x, input logic [3:0] k);
+        return (k[0] ? x : 32'd0) + (k[1] ? x << 1 : 32'd0) + (k[2] ? x << 2 : 32'd0) + (k[3] ? x << 3 : 32'd0);
+    endfunction
+
     // filter_block::volume_apply: 4.4 attenuation on a 16.6 sample (32-bit wrap, as the reference)
     function automatic logic [31:0] fvol(input logic [7:0] level, input logic [31:0] s);
         logic [31:0] t;
         if (level == 8'hff) return 32'd0;
-        t = (s << 5) - s * {28'd0, level[3:0]};
+        t = (s << 5) - mul4(s, level[3:0]);
         return 32'($signed(t) >>> (level[7:4] + 5));
     endfunction
 

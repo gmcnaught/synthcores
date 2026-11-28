@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # MU2000 tests that need no ROMs (the CI entry point; runs from any directory):
+#   y0: tools/sh2_randprog.py still gives the committed test images (tests/y0/SEED.hex), whose
+#       reference traces are hashed in tests/y0/expected.txt (tests/y0_check.sh, local).
 #   y3: the SWP30 HDL (hdl/swp30, AWM2 + mixer) on seeded stimuli (tools/swp30_stimgen.py, random
 #       wave memory) is identical to the reference (ref/swp30, S-MU2000's model) sample by sample,
 #       with every voice record checked after every sample. tests/y3/expected.txt pins each
@@ -24,6 +26,23 @@ step() {   # NAME COMMAND...
     local name=$1; shift
     if "$@"; then pass=$((pass + 1)); echo "== $name: PASS"
     else failed=$((failed + 1)); echo "== $name: FAIL"; fi
+}
+
+y0() {
+    local work ok=0 hex seed stop
+    work="$(mktemp -d)"
+    for hex in "$here"/y0/*.hex; do
+        seed="$(basename "$hex" .hex)"
+        stop="$(python3 "$core/tools/sh2_randprog.py" gen "$seed" "$work/$seed.bin" --extra 100)"
+        if python3 -c 'import sys; sys.exit(open(sys.argv[2], "rb").read() != bytes.fromhex(open(sys.argv[1]).read()))' "$hex" "$work/$seed.bin" \
+            && grep -q "^$seed $stop " "$here/y0/expected.txt"; then
+            echo "y0 image $seed: identical"
+        else
+            echo "y0 image $seed: differs"; ok=1
+        fi
+    done
+    rm -rf "$work"
+    return $ok
 }
 
 # RECORD=1 rewrites tests/y3/expected.txt from this run (after checking the HDL)
@@ -56,6 +75,7 @@ y3() {
     return $ok
 }
 
+step y0 y0
 if cmake -Wno-dev -S "$core/sim" -B "$out" "${gen[@]}" -DCMAKE_BUILD_TYPE=Release >/dev/null &&
    cmake --build "$out" -j "$jobs" --target swp30_bench swp30_replay >/dev/null; then
     step y3 y3

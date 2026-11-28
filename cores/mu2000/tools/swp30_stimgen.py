@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Seeded SWP30 register streams for the AWM2 tests (milestone Y3, no ROMs).
 
-Usage: swp30_stimgen.py SEED STIM_OUT WAVE_OUT [--seconds S] [--wave-mb N]
+Usage: swp30_stimgen.py SEED STIM_OUT WAVE_OUT [--seconds S] [--wave-mb N] [--dense FORMATS]
+
+--dense keys on all 64 voices at the first sample and keeps them sounding (looped, no release,
+both filters on as Chamberlin stages, routed to all 16 mixer outputs, pitch within an octave of
+the sample rate), with the sample format drawn from FORMATS (e.g. 1 for 12-bit only, 0123): the
+worst case of the voice and mixer stages, for clocks a sample (milestone Y3).
 
 STIM_OUT is a text access list, one access per line, in sample order:
     <n> w <addr> <data>     write16(addr, data) once n samples exist (hex addr 000-FFF, data)
@@ -218,6 +223,46 @@ class Gen:
             for slot, v in zip((0x24, 0x20, 0x22, 0x2a, 0x28, 0x26), co):
                 self.w(c, slot, v)
 
+    def dense(self, wave_words, formats):
+        r = self.r
+        for i in range(0x20):
+            self.mixer_regs(i, 0x38)
+        for c in range(64):
+            for i, v in enumerate([0x0808, 0x0810, 0x1008, 0xffff, 0xffff, 0xffff]):
+                self.w(c, 0x32 + i, v)                # mode 7 on every output, small attenuations
+        for i in range(16):
+            self.meli(i, r.randrange(-(1 << 26), 1 << 26))
+        for c in range(64):
+            self.w(c, 0x00, (r.randrange(4) << 14) | (r.randrange(2) << 12) | r.randrange(1, 0x800))
+            self.w(c, 0x01, (r.randrange(0x80) << 8) | r.randrange(0x20))
+            self.w(c, 0x02, (r.randrange(4) << 14) | (r.randrange(1, 0x10) << 11) | r.randrange(1, 0x800))
+            self.w(c, 0x03, (r.randrange(0x80) << 8) | r.randrange(0x20))
+            self.w(c, 0x04, r.randrange(0x20) << 11)
+            self.w(c, 0x05, r.randrange(0x80))
+            self.w(c, 0x06, (0x7f << 8) | 0x00)
+            self.w(c, 0x07, (0x40 << 8) | 0x00)
+            self.w(c, 0x08, (0x40 << 8) | 0x00)
+            self.w(c, 0x09, r.randrange(0x80) << 8)
+            self.w(c, 0x0a, self.lfo_tsp())
+            self.w(c, 0x0b, 0)
+            self.w(c, 0x10, 0)
+            self.w(c, 0x11, r.randrange(-0x400, 0x400) & 0x3fff)
+            fmt = int(r.choice(formats))
+            scale = r.randrange(8) if fmt == 3 else r.choice([0, r.randrange(8)])
+            adr = r.randrange(wave_words)
+            self.w(c, 0x12, 0)
+            self.w(c, 0x13, r.randrange(1, 64))
+            self.w(c, 0x14, 0)
+            self.w(c, 0x15, r.randrange(4000, 60000))
+            self.w(c, 0x16, ((fmt << 30) | (scale << 27) | (r.randrange(4) << 25) | adr) >> 16)
+            self.w(c, 0x17, adr)
+            for slot, v in zip((0x24, 0x20, 0x22, 0x2a, 0x28, 0x26), self.iir_coefs()):
+                self.w(c, slot, v)
+        for a in (0x1cf, 0x1ce, 0x18f, 0x18e):
+            self.wa(a, 0xffff)
+        self.wa(0x20e, 0)
+        self.out.append("%d end" % self.total)
+
     def run(self, wave_words):
         r = self.r
         # power-on: some mixer routes for the MEG returns and MELI, and every voice once
@@ -249,13 +294,17 @@ def main():
     ap.add_argument("wave")
     ap.add_argument("--seconds", type=float, default=0.25)
     ap.add_argument("--wave-mb", type=int, default=4)
+    ap.add_argument("--dense")
     a = ap.parse_args()
     size = a.wave_mb << 20
     wr = random.Random(a.seed * 7919 + 1)
     with open(a.wave, "wb") as f:
         f.write(wr.randbytes(size))
     g = Gen(a.seed, a.seconds)
-    g.run(size // 4)
+    if a.dense:
+        g.dense(size // 4, a.dense)
+    else:
+        g.run(size // 4)
     with open(a.stim, "w") as f:
         f.write("\n".join(g.out) + "\n")
 

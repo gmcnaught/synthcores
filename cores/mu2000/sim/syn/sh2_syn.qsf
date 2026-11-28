@@ -1,0 +1,19 @@
+# Standalone Quartus check of srg320's SH-2 core (VER = 1) with the SH7604 multiplier
+# (sh2_syn_top.sv) on the DE10-Nano's Cyclone V: fit, resources and timing only; all pins virtual.
+# winbuild_syn.sh sh2_syn.
+set_global_assignment -name FAMILY "Cyclone V"
+set_global_assignment -name DEVICE 5CSEBA6U23I7
+set_global_assignment -name TOP_LEVEL_ENTITY sh2_syn_top
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/core/SH_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/SH7604/SH7604_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/core/SH_mem.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/core/SH_regfile.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/core/SH_core.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/SH7604/MULT.sv
+set_global_assignment -name SYSTEMVERILOG_FILE sh2_syn_top.sv
+set_global_assignment -name SDC_FILE syn50.sdc
+set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_instance_assignment -name VIRTUAL_PIN ON -to *
+set_instance_assignment -name VIRTUAL_PIN OFF -to clk
+set_instance_assignment -name VIRTUAL_PIN OFF -to CLK
