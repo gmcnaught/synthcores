@@ -45,7 +45,14 @@ if [ "${MU2000_NO_COSIM:-0}" != 1 ] && command -v verilator >/dev/null; then
         --public-flat-rw --top-module sh2_cosim -Mdir "$v" \
         "$sh/core/SH_pkg.sv" "$sh/SH7604/SH7604_pkg.sv" "$sh/core/SH_regfile.sv" "$sh/core/SH_core.sv" \
         "$sh/SH7604/MULT.sv" "$core/sim/sh2_cosim.sv" > "$v.log" 2>&1 || { cat "$v.log" >&2; exit 1; }
-    rm -f "$dst/build-cosim/render" "$dst/build-cosim/y0trace"   # relink with the new core library
-    make -C "$dst" -j"$jobs" BUILD=build-cosim SMU_COSIM_DIR="$v" build-cosim/render build-cosim/y0trace >&2
+    # the SH7043 peripheral HDL checked beside the reference's (MU2000_COSIM_PERIPH=1)
+    vp="$core/out/vperiph"
+    mkdir -p "$vp"
+    verilator --cc --build -j "$jobs" -O3 --x-assign fast --x-initial fast \
+        -Wno-fatal -Wno-lint -Wno-style -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-UNOPTFLAT \
+        --top-module sh7043_periph_cosim -Mdir "$vp" \
+        "$core/hdl/sh2/sh7043_cmt.sv" "$core/sim/sh7043_periph_cosim.sv" > "$vp.log" 2>&1 || { cat "$vp.log" >&2; exit 1; }
+    rm -f "$dst/build-cosim/render" "$dst/build-cosim/y0trace"   # relink with the new libraries
+    make -C "$dst" -j"$jobs" BUILD=build-cosim SMU_COSIM_DIR="$v" SMU_PERIPH_DIR="$vp" build-cosim/render build-cosim/y0trace >&2
 fi
 echo "$dst"

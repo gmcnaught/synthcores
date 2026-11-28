@@ -30,7 +30,10 @@ contains MAME's SH7043, SWP30, SCI4 and HD44780 code, also BSD-3-Clause) at
   `MU2000_COSIM_TRACE=<file>` writes the device accesses (R/W, cycle, size, address, value) and
   `MU2000_COSIM_STATS=1` prints the counters at exit. `MU2000_COSIM_CHECK=1` adds the lockstep check:
   the interpreter shadows the core on its own state (reads fed from the core's, writes and
-  R0-R15/PR/SR/GBR/VBR compared after every retired instruction, interrupts replayed). Without `SMU_COSIM` the hooks are stubs and
+  R0-R15/PR/SR/GBR/VBR compared after every retired instruction, interrupts replayed).
+  `MU2000_COSIM_PERIPH=1` runs the SH7043 peripheral HDL (`hdl/sh2`, Verilated from
+  `sim/sh7043_periph_cosim.sv` into `out/vperiph`) beside S-MU2000's peripherals and compares
+  every read and interrupt raise (`MU2000_COSIM_PERIPH_LOG=<file>` logs its operations). Without `SMU_COSIM` the hooks are stubs and
   nothing changes. `sh2_cosim.cpp` is GPL-2.0-or-later (it links srg320's core).
 - `sh2_pipe_model.h`: the model. A port of `SH_core`'s control logic (stage registers, stall
   and split conditions, PC and fetch, the multiplier's busy counter), clocked once per CPU

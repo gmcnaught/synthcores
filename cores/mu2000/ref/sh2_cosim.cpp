@@ -22,6 +22,8 @@
 #include "Vsh2_cosim.h"
 #include "Vsh2_cosim___024root.h"
 #include "Vsh2_cosim__Dpi.h"
+#include "Vsh7043_periph_cosim.h"
+#include "mame/cpu/sh_cmt.h"
 #include "verilated.h"
 
 #include <array>
@@ -161,6 +163,63 @@ struct bus_access { u32 addr; int size; u32 value; };
 struct group { std::deque<bus_access> reads, writes; std::deque<unsigned> levels; };   // levels: one per vector read
 struct retire_rec { u32 seq, pc, ir; u64 cycle; std::array<u32, 17> r; };
 
+// ---- Peripheral HDL check (MU2000_COSIM_PERIPH=1): the SH7043 peripheral HDL
+// (sim/sh7043_periph_cosim.sv) sees every operation S-MU2000's peripheral sees, in the same order:
+// a register read (after the reference's, values compared), a register write (before the
+// reference's, since the reference's write ends with the global internal_update), and every
+// catch-up (sh7042_device::internal_update, hooked). Interrupt raises are counted on both sides.
+// The HDL's time advances one clock per CPU cycle (tick). Peripherals so far: the CMT.
+struct periph_check {
+	VerilatedContext ctx;
+	Vsh7043_periph_cosim m{&ctx};
+	u64 now = 0;
+	u64 n_ops = 0, n_reads = 0, n_mismatch = 0;
+	u64 hdl_irq[2] = {0, 0}, ref_irq[2] = {0, 0};
+	std::FILE *log = nullptr;                    // MU2000_COSIM_PERIPH_LOG
+
+	void init()
+	{
+		m.clk = 0; m.rst_n = 1; m.tick = 0; m.op_valid = 0; m.now = 0;
+		m.eval(); m.rst_n = 0; m.eval(); m.rst_n = 1; m.eval();
+	}
+	void clock() { m.clk = 1; m.eval(); m.clk = 0; m.eval(); }
+	void advance(u64 to)
+	{
+		while (now < to) {
+			m.now = now; m.tick = 1; m.op_valid = 0;
+			clock();
+			m.tick = 0;
+			now++;
+		}
+	}
+	// one operation; returns the read value
+	u16 op(unsigned kind, bool at_now, u32 addr, u16 wdata, u16 wmask, u64 at)
+	{
+		advance(at);
+		m.now = now; m.tick = 0;
+		m.op_valid = 1; m.op_kind = kind; m.op_at_now = at_now; m.op_addr = addr; m.op_wdata = wdata; m.op_wmask = wmask;
+		m.eval();
+		const u16 rd = m.rdata;
+		const unsigned irq = m.cmt_irq;
+		clock();
+		m.op_valid = 0;
+		hdl_irq[0] += irq & 1; hdl_irq[1] += (irq >> 1) & 1;
+		n_ops++;
+		if (log)
+			std::fprintf(log, "%llu %c%s %08x %04x/%04x -> %04x irq %u\n", (unsigned long long)now,
+			             "RWC"[kind], at_now ? "@now" : "", addr, wdata, wmask, rd, irq);
+		return rd;
+	}
+	void report(const char *what, u64 at, u32 addr)
+	{
+		n_mismatch++;
+		if (n_mismatch <= 20)
+			std::fprintf(stderr, "periph check: cycle %llu, %08x: %s\n", (unsigned long long)at, addr, what);
+	}
+};
+
+static bool is_checked_periph(u32 a) { return a >= 0xffff83d0u && a < 0xffff83e0u; }   // CMT
+
 struct cosim {
 	VerilatedContext ctx;
 	Vsh2_cosim top{&ctx};
@@ -181,6 +240,7 @@ struct cosim {
 	u64 now = 0;
 	u64 n_checked = 0, n_mismatch = 0, n_replayed_ints = 0;
 	group *cur = nullptr;                        // the group the interpreter is consuming
+	std::unique_ptr<periph_check> pc;            // MU2000_COSIM_PERIPH
 	u32 cur_seq = 0;
 	bool cur_bad = false;
 
@@ -245,6 +305,16 @@ static bool want_check()
 }
 
 extern "C" svBit cosim_check_on() { return want_check(); }
+
+static void cmt_irq_hook(int ch) { if (g_cosim && g_cosim->pc) g_cosim->pc->ref_irq[ch & 1]++; }
+
+void sh2_device::cosim_periph_catch_up(u64 current_time)
+{
+	cosim &c = *static_cast<cosim *>(m_cosim);
+	if (!c.pc) return;
+	const u64 tc = total_cycles();
+	c.pc->op(2, current_time == tc, 0, 0, 0, tc);
+}
 extern "C" void cosim_ev_reg(unsigned n, unsigned v) { if (g_cosim && n < 17) g_cosim->gpr[n] = v; }
 extern "C" void cosim_ev_ctrl(unsigned seq, svBit exc, unsigned which, unsigned v)
 {
@@ -264,6 +334,14 @@ static void cosim_report()
 		std::fprintf(stderr, "cosim check: %llu instructions checked against the interpreter, %llu interrupts replayed, "
 		             "%llu mismatches\n", (unsigned long long)g_cosim->n_checked,
 		             (unsigned long long)g_cosim->n_replayed_ints, (unsigned long long)g_cosim->n_mismatch);
+	if (g_cosim && g_cosim->pc) {
+		const periph_check &p = *g_cosim->pc;
+		std::fprintf(stderr, "periph check: %llu operations, %llu reads compared, CMI raises HDL %llu/%llu reference %llu/%llu, "
+		             "%llu mismatches\n", (unsigned long long)p.n_ops, (unsigned long long)p.n_reads,
+		             (unsigned long long)p.hdl_irq[0], (unsigned long long)p.hdl_irq[1],
+		             (unsigned long long)p.ref_irq[0], (unsigned long long)p.ref_irq[1],
+		             (unsigned long long)(p.n_mismatch + (p.hdl_irq[0] != p.ref_irq[0]) + (p.hdl_irq[1] != p.ref_irq[1])));
+	}
 	if (g_cosim && g_cosim->trace)
 		std::fflush(g_cosim->trace);
 }
@@ -279,6 +357,13 @@ void sh2_device::cosim_reset()
 	}
 	cosim &c = *static_cast<cosim *>(m_cosim);
 	c.check = want_check();
+	if (const char *e = std::getenv("MU2000_COSIM_PERIPH"); e && *e && *e != '0') {
+		c.pc = std::make_unique<periph_check>();
+		c.pc->init();
+		if (const char *l = std::getenv("MU2000_COSIM_PERIPH_LOG"); l && *l)
+			c.pc->log = std::fopen(l, "w");
+		g_y2_cmt_irq = cmt_irq_hook;
+	}
 	c.reset();
 	c.bt = bus_timing();
 	c.bt.bsc = cosim_bsc();
@@ -323,6 +408,14 @@ void sh2_device::cosim_run()
 						if (!wr) g->levels.push_back(t.int_lvl_latch);
 					}
 				}
+				if (wr && c.pc && is_checked_periph(addr)) {
+					// 16-bit registers: a word, or a byte with the mask of its half (the reference's map)
+					const u32 d0 = t.bus_wdata;
+					auto w16 = [&](u32 a2, u16 v, u16 msk) { c.pc->op(1, false, a2, v, msk, now); };
+					if (size == 2) w16(addr, u16(d0 >> shift), 0xffff);
+					else if (size == 1) w16(addr & ~1u, (addr & 1) ? u16(u8(d0 >> shift)) : u16(u8(d0 >> shift) << 8), (addr & 1) ? 0x00ff : 0xff00);
+					else { w16(addr, u16(d0 >> 16), 0xffff); w16(addr + 2, u16(d0), 0xffff); }
+				}
 				if (wr) {
 					const u32 d = t.bus_wdata;
 					if (size == 4) write_long(addr, d);
@@ -342,6 +435,20 @@ void sh2_device::cosim_run()
 					else if (size == 2) v = u32(read_word(addr)) << shift;
 					else v = u32(read_byte(addr)) << shift;
 					t.mem_rdata = v;
+					if (c.pc && is_checked_periph(addr)) {
+						auto r16 = [&](u32 a2) { return c.pc->op(0, false, a2, 0, 0, now); };
+						u32 h;
+						if (size == 2) h = r16(addr);
+						else if (size == 1) { const u16 x = r16(addr & ~1u); h = (addr & 1) ? (x & 0xff) : (x >> 8); }
+						else h = u32(r16(addr)) << 16 | r16(addr + 2);
+						const u32 ref = size == 4 ? v : size == 2 ? u32(u16(v >> shift)) : u32(u8(v >> shift));
+						c.pc->n_reads++;
+						if (h != ref) {
+							char b[96];
+							std::snprintf(b, sizeof b, "read %d bytes: HDL %x, reference %x", size, h, ref);
+							c.pc->report(b, now, addr);
+						}
+					}
 					if (g)
 						g->reads.push_back({addr, size, size == 4 ? v : size == 2 ? u32(u16(v >> shift)) : u32(u8(v >> shift))});
 					if (c.trace && is_dev(addr))
@@ -361,6 +468,10 @@ void sh2_device::cosim_run()
 			cosim_interrupt_taken(vec);
 		}
 		c.n_cycles++;
+		if (c.pc && (c.pc->hdl_irq[0] != c.pc->ref_irq[0] || c.pc->hdl_irq[1] != c.pc->ref_irq[1])) {
+			c.pc->report("CMI raise counts differ", now, 0xffff83d0);
+			c.pc->hdl_irq[0] = c.pc->ref_irq[0]; c.pc->hdl_irq[1] = c.pc->ref_irq[1];
+		}
 		while (c.check && !c.retires.empty()) {
 			cosim_shadow_step(&c.retires.front());
 			c.retires.pop_front();
