@@ -14,14 +14,15 @@
 //       words the voice will use this sample, one a clock, ahead of the others;
 //   F2  takes the words in order (dq) and makes the four samples to interpolate: the 8/12/16-bit
 //       extract and scaling, or the compressed decode (one byte a clock);
-//   C   the voice itself: pitch EG, interpolation, pitch step, both filter stages, the IIR pair,
-//       envelope, volume, LFO; writes the voice back (6-12 clocks; 2 for a silent voice);
+//   C   the voice itself, as three stages on three voices at once: X interpolation, pitch step,
+//       glides and LFO (2 clocks); Y the filter stages and the envelope (2-7); Z the IIR pair,
+//       volume and the write back (3); a silent voice a clock in each. P prepares X's next voice;
 //   M   adds the voice's output to the 32 mixer sums, 4 outputs (8 sums) a clock, then the 32
 //       MEG/MELI inputs after the last voice.
 // Stages touch different voices except through the FIFOs, and a voice's record is written only
-// by C, after F1 and F2 have used it, so the order of the reference is kept. The only state
-// shared between voices is the random seed (C, in voice order) and the mixer sums (wrapping
-// adds, order free).
+// by C's Z, after F1, F2, X and Y have used it, so the order of the reference is kept. The only
+// state shared between voices is the random seed (X, in voice order) and the mixer sums
+// (wrapping adds, order free).
 //
 // Commands (one at a time; cmd_ready pulses when done). A command acts once cmd_n samples exist:
 // the engine first makes samples until it has cmd_n, as the reference's CPU runs before each sample.
@@ -33,16 +34,34 @@
 // unmasked sums; the memory wraps). wv_req is a one-clock request, accepted on that clock; the
 // data comes back in request order on wv_ack, at any latency. At most DQD words are requested
 // and not yet used.
+//
+// NCHIP = 2: the MU2000's two chips on one datapath. The voice records, mixer entries and the
+// per-chip registers (sample counter, random seed, keyon mask, internal address) are kept per
+// chip; the stages above run one chip's sample at a time (cc), master and slave in turn, as the
+// reference's mu2000::run_sample does. Each chip has its own MEG (the slave's left out with
+// SLAVE_MEG = 0, a debug option: as an empty program, exact only while the firmware leaves the
+// slave's MEG empty, which insertion effects on slave voices do not), which runs its program
+// while the datapath goes on: the other chip's voices, then the chip's own next sample, whose X
+// waits for the MEG before a random LFO step (the seed) and whose mixer waits for it before the
+// MEG's returns (m20-m2F; so the sample's end, which replaces the sends, comes after it). Of a
+// chip's commands only the MEG's registers and keyon (which draws from the seed) wait for its MEG. The MELI inputs are wired here as the MU2000 wires them: the master's 0-13 are the slave's
+// MELO 0-13 of the previous sample, the slave's 0-5, 8, 9 the master's MELO 0-5, 8, 9 of the
+// previous sample, each clamped to +-2^26 (swp30_device::melo); the slave's 6, 7 (A/D) and the
+// others 0. Commands name their chip (cmd_chip); smp_valid comes when a chip's MEG ends, with
+// smp_chip; mix_out / dac_out are the master's, mix_out1 / dac_out1 the slave's.
 module swp30
     import swp30_pkg::*;
 #(
     parameter logic [31:0] RAND_SEED = 32'h9d14abd7,    // swp30_device's default seed
-    parameter int          DQD = 32                     // wave words in flight or buffered
+    parameter int          DQD = 32,                    // wave words in flight or buffered
+    parameter int          NCHIP = 1,                   // 1, or 2 (master and slave)
+    parameter bit          SLAVE_MEG = 1                // NCHIP = 2: build the slave's MEG
 )(
     input  logic        clk,
     input  logic        rst,
 
     input  logic        cmd_valid,
+    input  logic        cmd_chip,           // NCHIP = 2: 0 master, 1 slave
     input  logic [1:0]  cmd_kind,
     input  logic [31:0] cmd_n,
     input  logic [11:0] cmd_addr,
@@ -51,8 +70,10 @@ module swp30
     output logic [15:0] rd_data,
 
     output logic        smp_valid,          // one clock after each sample; mix_out holds it
+    output logic        smp_chip,           // NCHIP = 2: whose sample
     output logic [31:0] sample_count,
     output logic [31:0] mix_out [32],       // MELO 0-15 (mix 00-0F), MEG sends m20-m2F (10-1F)
+    output logic [31:0] mix_out1 [32],      // NCHIP = 2: the slave's
     output logic        vo_valid,           // each voice's output as it is made (bench)
     output logic [5:0]  vo_chan,
     output logic [31:0] vo_data,
@@ -63,7 +84,8 @@ module swp30
     input  logic [31:0] wv_data,
 
     output logic [31:0] dac_out [2],        // the sample's DAC pair (adc_step's m_adc[0], [1])
-    // reverb RAM and sine table (swp30_meg.sv)
+    output logic [31:0] dac_out1 [2],       // NCHIP = 2: the slave's
+    // reverb RAM and sine table (swp30_meg.sv); rv1_* / st1_* the slave MEG's
     output logic        rv_req,
     output logic        rv_we,
     output logic [17:0] rv_addr,
@@ -74,13 +96,28 @@ module swp30
     output logic        st_req,
     output logic [14:0] st_addr,
     input  logic        st_ack,
-    input  logic [15:0] st_data
+    input  logic [15:0] st_data,
+    output logic        rv1_req,
+    output logic        rv1_we,
+    output logic [17:0] rv1_addr,
+    output logic [15:0] rv1_wdata,
+    input  logic        rv1_ready,
+    input  logic        rv1_ack,
+    input  logic [15:0] rv1_rdata,
+    output logic        st1_req,
+    output logic [14:0] st1_addr,
+    input  logic        st1_ack,
+    input  logic [15:0] st1_data
 );
 `include "swp30_tables.svh"
 
     localparam logic [1:0] CMD_GEN = 2'd0, CMD_WRITE = 2'd1, CMD_READ = 2'd2, CMD_MELI = 2'd3;
     localparam int DQB = $clog2(DQD);
     typedef logic [DQB:0] dcnt_t;
+    localparam bit PAIR = NCHIP > 1;
+    localparam int VI = $clog2(64 * NCHIP);      // voice record index {chip, channel}
+    localparam int MI = $clog2(128 * NCHIP);     // mixer entry index {chip, entry}
+    logic cc;                                    // the chip the stages and commands work on
 
     // ---------------------------------------------------------------- storage
     // the streaming fields F1 and F2 read, copied from every write of vram
@@ -100,19 +137,19 @@ module swp30
         return s;
     endfunction
 
-    voice_t vram [64];
-    logic [5:0]  vra;               // read address (registered read)
+    voice_t vram [64 * NCHIP];
+    logic [5:0]  vra;               // read address (registered read), in chip cc
     voice_t      vrd;
     logic        vwe;
     logic [5:0]  vwa;
     voice_t      vwd;
-    strm_t       sram [64];
+    strm_t       sram [64 * NCHIP];
     logic [5:0]  sra1;
     strm_t       srd1;
     always_ff @(posedge clk) begin
-        if (vwe) begin vram[vwa] <= vwd; sram[vwa] <= to_strm(vwd); end
-        vrd <= vram[vra];
-        srd1 <= sram[sra1];
+        if (vwe) begin vram[VI'({cc, vwa})] <= vwd; sram[VI'({cc, vwa})] <= to_strm(vwd); end
+        vrd <= vram[VI'({cc, vra})];
+        srd1 <= sram[VI'({cc, sra1})];
     end
 
     // mixer: entry 00-3F input = voice, 40-7F slots 38-3D of channels 00-3F; per entry vol 0-2, route 0-2
@@ -120,42 +157,98 @@ module swp30
     logic [6:0]  mra;
     logic [15:0] mrd [6];
     logic        mwe, mclr;
-    logic [6:0]  icnt;
+    logic [7:0]  icnt;
     logic [6:0]  mwa;
     logic [2:0]  mwk;
     logic [15:0] mwd;
     genvar gk;
     generate
         for (gk = 0; gk < 6; gk++) begin : mixram
-            logic [15:0] ram [128];
+            logic [15:0] ram [128 * NCHIP];
             always_ff @(posedge clk) begin
-                if (mclr || (mwe && mwk == 3'(gk))) ram[mwa] <= mclr ? 16'd0 : mwd;
-                mrd[gk] <= ram[mra];
+                if (mclr || (mwe && mwk == 3'(gk))) ram[MI'({cc, mwa})] <= mclr ? 16'd0 : mwd;
+                mrd[gk] <= ram[MI'({cc, mra})];
             end
         end
     endgenerate
 
+    // the active chip's registers; the other chip's wait in bk_* (NCHIP = 2)
     logic [31:0] sample_counter;
     logic [31:0] seed;
     logic [63:0] keyon_mask;
     logic [15:0] internal_adr;
+    logic [31:0] bk_sample_counter, bk_seed;
+    logic [63:0] bk_keyon_mask;
+    logic [15:0] bk_internal_adr;
     logic [31:0] meli [16];
-    logic [31:0] megm [16];          // m20-m2F (the MEG's)
-    logic [31:0] mdac [2];
-    logic        ra_valid, ra_done, meg_run, meg_done;
-    logic [15:0] ra_rdata;
-    logic [31:0] meg_seed;
-    logic [31:0] meg_sends [16];
-    always_comb for (int i = 0; i < 16; i++) meg_sends[i] = mix_out[16 + i];
+    logic [31:0] megm [16], megm0 [16], megm1 [16];   // m20-m2F (the MEGs')
+    logic [31:0] mdac0 [2], mdac1 [2];
+    logic        ra_valid, meg_run;
+    logic        ra_done, ra_done0, ra_done1, meg_done0, meg_done1;
+    logic [15:0] ra_rdata, ra_rdata0, ra_rdata1;
+    logic [31:0] meg_seed0, meg_seed1;
+    logic [31:0] meg_sends0 [16], meg_sends1 [16];
+    logic [31:0] sc0, sc1;                       // each chip's sample counter, for its MEG
+    logic [1:0]  megbusy;                        // the chip's MEG is running its program
+    logic [31:0] melo_old [10];                  // NCHIP = 2: the master's MELO 0-9 of the sample before
+    logic [1:0]  smp_pend;                       // NCHIP = 2: a chip's sample to report on smp_valid
+    function automatic logic [31:0] melo_clamp(input logic [31:0] x);   // swp30_device::melo
+        if ($signed(x) < -32'sh4000000) return 32'hfc000000;
+        if ($signed(x) > 32'sh4000000) return 32'h04000000;
+        return x;
+    endfunction
+    always_comb begin
+        for (int i = 0; i < 16; i++) begin meg_sends0[i] = mix_out[16 + i]; meg_sends1[i] = mix_out1[16 + i]; end
+        sc0 = (PAIR && cc) ? bk_sample_counter : sample_counter;
+        sc1 = cc ? sample_counter : bk_sample_counter;
+        for (int i = 0; i < 16; i++) megm[i] = cc ? megm1[i] : megm0[i];
+        ra_done = cc ? ra_done1 : ra_done0;
+        ra_rdata = cc ? ra_rdata1 : ra_rdata0;
+    end
     swp30_meg meg (
         .clk, .rst,
-        .ra_valid, .ra_we(cmd_kind == CMD_WRITE), .ra_addr(cmd_addr), .ra_wdata(cmd_data[15:0]),
-        .ra_done, .ra_rdata,
-        .run(meg_run), .sends(meg_sends), .scount(sample_counter), .seed_in(seed),
-        .seed_out(meg_seed), .run_done(meg_done), .mret(megm), .mdac,
+        .ra_valid(ra_valid && !cc), .ra_we(cmd_kind == CMD_WRITE), .ra_addr(cmd_addr), .ra_wdata(cmd_data[15:0]),
+        .ra_done(ra_done0), .ra_rdata(ra_rdata0),
+        .run(meg_run && !cc), .sends(meg_sends0), .scount(sc0), .seed_in(seed),
+        .seed_out(meg_seed0), .run_done(meg_done0), .mret(megm0), .mdac(mdac0),
         .rv_req, .rv_we, .rv_addr, .rv_wdata, .rv_ready, .rv_ack, .rv_rdata,
         .st_req, .st_addr, .st_ack, .st_data
     );
+    generate
+        if (PAIR && SLAVE_MEG) begin : g_meg1
+            swp30_meg meg1 (
+                .clk, .rst,
+                .ra_valid(ra_valid && cc), .ra_we(cmd_kind == CMD_WRITE), .ra_addr(cmd_addr), .ra_wdata(cmd_data[15:0]),
+                .ra_done(ra_done1), .ra_rdata(ra_rdata1),
+                .run(meg_run && cc), .sends(meg_sends1), .scount(sc1), .seed_in(seed),
+                .seed_out(meg_seed1), .run_done(meg_done1), .mret(megm1), .mdac(mdac1),
+                .rv_req(rv1_req), .rv_we(rv1_we), .rv_addr(rv1_addr), .rv_wdata(rv1_wdata),
+                .rv_ready(rv1_ready), .rv_ack(rv1_ack), .rv_rdata(rv1_rdata),
+                .st_req(st1_req), .st_addr(st1_addr), .st_ack(st1_ack), .st_data(st1_data)
+            );
+        end else begin : g_nomeg1
+            // no slave MEG, as an empty program: m20-m2F are the sends of the sample before (the
+            // mixer reads them before this sample's sends replace them), m30/m31 0, the seed
+            // unchanged, its registers read 0. Exact only while the firmware leaves the slave's MEG
+            // empty
+            logic dn, rd;
+            logic [31:0] sd;
+            always_ff @(posedge clk) begin
+                dn <= meg_run && cc; sd <= seed;
+                rd <= ra_valid && cc;
+            end
+            assign meg_done1 = dn;
+            assign meg_seed1 = sd;
+            assign ra_done1 = rd;
+            assign ra_rdata1 = 16'd0;
+            always_comb begin
+                for (int i = 0; i < 16; i++) megm1[i] = mix_out1[16 + i];
+                mdac1[0] = 32'd0; mdac1[1] = 32'd0;
+            end
+            assign rv1_req = 1'b0; assign rv1_we = 1'b0; assign rv1_addr = 18'd0; assign rv1_wdata = 16'd0;
+            assign st1_req = 1'b0; assign st1_addr = 15'd0;
+        end
+    endgenerate
     function automatic logic is_meg_reg(input logic [11:0] a);
         case (a[5:0])
             6'h21, 6'h23, 6'h25, 6'h27, 6'h29, 6'h2b, 6'h30, 6'h31, 6'h3e, 6'h3f: return 1'b1;
@@ -334,7 +427,7 @@ module swp30
         E_INIT, E_IDLE, E_CMD,
         E_WR0, E_WR1, E_WR2, E_RD0, E_RD1, E_RD2,
         E_KON0, E_KON1, E_KON2, E_KON3,
-        E_RUN, E_MEND, E_MEG0, E_MEG1, E_MRA
+        E_RUN, E_MEND, E_MEG0, E_MEG1, E_MRA, E_SWAP, E_INI2
     } estate_t;
     estate_t st;
     logic go;
@@ -357,9 +450,23 @@ module swp30
     logic signed [31:0] acc_r;       // d3 >>> scale, the decoder's accumulator
     logic [6:0]  f2n;                // voices F2 has finished this sample
 
-    typedef enum logic [3:0] { C_IDLE, C_A, C_B, C_F0, C_F1, C_F2, C_R, C_I1, C_I2, C_V, C_Q } cstate_t;
-    cstate_t cst;
-    logic [5:0]  cch;
+    // C runs as three overlapped stages, each on its own voice, in voice order:
+    //   X  load (from P and F2) and C_B: interpolation, pitch step, glides, p2 * B, LFO (the seed)
+    //   Y  the filter stages (C_Q or C_F0-C_F2, twice for two stages) and C_R (envelope, s2)
+    //   Z  the IIR pair (C_I1, C_I2), volume, write back and the mixer (C_V)
+    // A stage hands its voice to the next when that one is free (x_full, y_full); only Z writes
+    // the record back. Silent voices go through X, Y and Z a clock each.
+    typedef enum logic [1:0] { X_IDLE, X_A, X_B } xstate_t;
+    typedef enum logic [3:0] { Y_IDLE, Y_Q, Y_F0, Y_F1, Y_F2, Y_R } ystate_t;
+    typedef enum logic [1:0] { Z_IDLE, Z_I1, Z_I2, Z_V } zstate_t;
+    xstate_t xst;
+    ystate_t yst;
+    zstate_t zst;
+    logic [3:0]  cst;                // the Y stage (bench profile)
+    assign cst = 4'(yst);
+    logic [5:0]  cch;                // keyon's channel
+    logic [5:0]  xch, xcho, ych, zch;   // X's next voice; the voice X, Y, Z hold
+    logic        x_full, y_full, xsil, ysil, xf1on;
     logic        vage;               // vrd holds vram[vra]
     logic [5:0]  xi;                 // M: MEG/MELI mixer inputs taken this sample
     logic        cdone;
@@ -379,14 +486,21 @@ module swp30
     logic [2:0]  dmode [16];         // the entry, decoded per output (mode, left and right attenuation)
     logic [8:0]  daL [16], daR [16];
 
-    // C datapath
-    voice_t V;
+    // C datapath: X
+    voice_t VX;
     logic signed [31:0] lfo_p;       // pitch LFO this sample
-    logic [31:0] lfo_a;              // amplitude LFO this sample
+    logic [31:0] lfo_a_x;            // amplitude LFO this sample
     logic signed [15:0] sv [4];
     logic [10:0] t0n, t1n, t1i, t0i; // interpolation factors (T0[~i], T1[~i], T1[i], T0[i])
     logic [12:0] pbase;
     logic [3:0]  pe;
+    logic signed [15:0] s1x;
+    logic signed [41:0] p2B1x, p2B2x;
+    logic        f2onx;
+    logic [31:0] p2ax, p2bx;
+    // Y
+    voice_t VY;
+    logic [31:0] lfo_a_y;
     logic signed [15:0] s1;
     logic        stg;                // 0 = filter 1, 1 = filter 2
     logic signed [31:0] y0_1, fy0, fH, fB;
@@ -395,20 +509,25 @@ module swp30
     logic signed [41:0] p2B1, p2B2;
     logic        f2on;
     logic [31:0] p2a, p2b;
+    logic signed [31:0] s2y;
+    logic [15:0] eresy;
+    logic signed [31:0] fv1;         // fvol(lvl1, s1 << 6), made in the clock after C_B
+    // Z
+    voice_t VZ;
+    logic [31:0] lfo_a;
     logic signed [31:0] s2, s3, ya;
     logic [15:0] eres;
-    logic signed [31:0] fv1;         // fvol(lvl1, s1 << 6), made in the clock after C_B
 
     // ---------------------------------------------------------------- C: combinational parts
     logic [1:0] fmt;
     logic       rev;
-    assign fmt = V.address[31:30];
-    assign rev = V.loop[31];
+    assign fmt = VX.address[31:30];
+    assign rev = VX.loop[31];
 
     logic [31:0] loop_size;
     always_comb begin
-        loop_size = {8'd0, V.loop[23:0]};
-        if (loop_size == 0 && !(V.loop[31] || V.start[30])) loop_size = 32'h400;
+        loop_size = {8'd0, VX.loop[23:0]};
+        if (loop_size == 0 && !(VX.loop[31] || VX.start[30])) loop_size = 32'h400;
     end
 
     // P: the next voice, prepared while C runs the current one (P0: pitch EG step and LFO values
@@ -448,26 +567,26 @@ module swp30
     logic [31:0] pstep;
     assign pstep = ({19'd0, pbase} << 10) >> (4'd15 - pe);
 
-    // envelope step (combinational on V and the sample counter)
+    // envelope step (combinational on VY and the sample counter)
     logic [15:0] env_res, env_lvl_n;
     logic [1:0]  env_mode_n;
     always_comb begin
         logic signed [31:0] lv, lim;
         logic [15:0] reg_;
-        env_res = V.env_level + {2'd0, V.rel_glo[7:0], 6'd0};
-        env_lvl_n = V.env_level;
-        env_mode_n = V.env_mode;
-        lv = 32'(V.env_level);
+        env_res = VY.env_level + {2'd0, VY.rel_glo[7:0], 6'd0};
+        env_lvl_n = VY.env_level;
+        env_mode_n = VY.env_mode;
+        lv = 32'(VY.env_level);
         lim = 0; reg_ = 0;
-        case (V.env_mode)
+        case (VY.env_mode)
             ATTACK: begin
-                lv = lv - 32'(level_step(32'(V.attack[15:8]) + ((32'(V.env_level) >> 9) << 2), sample_counter));
+                lv = lv - 32'(level_step(32'(VY.attack[15:8]) + ((32'(VY.env_level) >> 9) << 2), sample_counter));
                 if (lv <= 0) begin lv = 0; env_mode_n = DECAY1; end
                 env_lvl_n = 16'(lv);
-                if (V.attack[7:0] == 0) env_res = {2'd0, V.rel_glo[7:0], 6'd0};
+                if (VY.attack[7:0] == 0) env_res = {2'd0, VY.rel_glo[7:0], 6'd0};
             end
             DECAY1, DECAY2: begin
-                reg_ = V.env_mode == DECAY1 ? V.decay1 : V.decay2;
+                reg_ = VY.env_mode == DECAY1 ? VY.decay1 : VY.decay2;
                 lim = 32'({reg_[7:0], 6'd0});
                 if (lv < lim) begin
                     lv = lv + 32'(level_step(32'(reg_[15:8]), sample_counter));
@@ -478,12 +597,12 @@ module swp30
                 end
                 env_lvl_n = 16'(lv);
                 if (lv == lim) begin
-                    if (V.env_mode == DECAY1) env_mode_n = DECAY2;
-                    else if (V.rel_glo[15]) env_mode_n = RELEASE;
+                    if (VY.env_mode == DECAY1) env_mode_n = DECAY2;
+                    else if (VY.rel_glo[15]) env_mode_n = RELEASE;
                 end
             end
             default: begin
-                lv = lv + 32'(level_step(32'(V.rel_glo[15:8] ^ 8'h80), sample_counter));
+                lv = lv + 32'(level_step(32'(VY.rel_glo[15:8] ^ 8'h80), sample_counter));
                 if (lv > 32'sh3fff) lv = 32'sh3fff;
                 env_lvl_n = 16'(lv);
             end
@@ -497,13 +616,13 @@ module swp30
     logic signed [41:0] fp2B;
     always_comb begin
         if (!stg) begin
-            fmode = V.f1a[15:12]; fiir = V.f1a[13];
-            fx1 = V.f1_x1; fx2 = V.f1_x2; fyy0 = V.f1_y0; fyy1 = V.f1_y1;
-            fb_ = V.f1_b; fl = V.f1_l; fp1 = V.p1_1; fp2 = p2a; fp2B = p2B1;
+            fmode = VY.f1a[15:12]; fiir = VY.f1a[13];
+            fx1 = VY.f1_x1; fx2 = VY.f1_x2; fyy0 = VY.f1_y0; fyy1 = VY.f1_y1;
+            fb_ = VY.f1_b; fl = VY.f1_l; fp1 = VY.p1_1; fp2 = p2a; fp2B = p2B1;
         end else begin
-            fmode = V.f2a[15:12]; fiir = V.f2a[13];
-            fx1 = V.f2_x1; fx2 = V.f2_x2; fyy0 = V.f2_y0; fyy1 = V.f2_y1;
-            fb_ = V.f2_b; fl = V.f2_l; fp1 = V.p1_2; fp2 = p2b; fp2B = p2B2;
+            fmode = VY.f2a[15:12]; fiir = VY.f2a[13];
+            fx1 = VY.f2_x1; fx2 = VY.f2_x2; fyy0 = VY.f2_y0; fyy1 = VY.f2_y1;
+            fb_ = VY.f2_b; fl = VY.f2_l; fp1 = VY.p1_2; fp2 = p2b; fp2B = p2B2;
         end
     end
     // the stage's input u (raw sample for filter 1, filter 1's output for filter 2) and its scale
@@ -533,8 +652,8 @@ module swp30
         return {mode, {1'b0, m[0][15:8]} + {1'b0, sl}, {1'b0, m[0][7:0]} + {1'b0, sl}};
     endfunction
 
-    // the shared multipliers of C: p1 (filter stages), p2 (C_B: p2 * B of stage 1; C_F0: an IIR
-    // form's p2 * d), the IIR pair's three (C_I1, then C_I2)
+    // the multipliers of Y: p1 (filter stages), p2 (C_F0: an IIR form's p2 * d); of Z: the IIR
+    // pair's three (C_I1, then C_I2). X has its own two p2 * B (C_B)
     logic signed [31:0] f_h, f_x, f_b;
     logic signed [49:0] m1_p;
     logic signed [41:0] m2a_p;
@@ -547,15 +666,14 @@ module swp30
             default:    f_x = 0 - $signed(fyy0);
         endcase
         f_b = $signed(fb_) + 32'(fPh >>> 16);
-        m1_p = mul_p1(fp1, cst == C_F1 ? f_b : fiir ? f_x : f_h);
-        m2a_p = cst == C_B ? mul_p2(V.f1a[12] ? 32'(V.p2) : 32'h80, $signed(V.f1_b))
-                           : mul_p2(fp2, $signed(fyy1) - $signed(fyy0));
-        if (cst == C_I1)
-            iir_sum = 64'($signed(V.ia00)) * 64'($signed(s2[24:0])) + 64'($signed(V.ia01)) * 64'($signed(V.hx0[24:0]))
-                    + 64'($signed(V.ib0)) * 64'($signed(V.hy0[24:0]));
+        m1_p = mul_p1(fp1, yst == Y_F1 ? f_b : fiir ? f_x : f_h);
+        m2a_p = mul_p2(fp2, $signed(fyy1) - $signed(fyy0));
+        if (zst == Z_I1)
+            iir_sum = 64'($signed(VZ.ia00)) * 64'($signed(s2[24:0])) + 64'($signed(VZ.ia01)) * 64'($signed(VZ.hx0[24:0]))
+                    + 64'($signed(VZ.ib0)) * 64'($signed(VZ.hy0[24:0]));
         else
-            iir_sum = 64'($signed(V.ia10)) * 64'($signed(ya[24:0])) + 64'($signed(V.ia11)) * 64'($signed(V.hx1[24:0]))
-                    + 64'($signed(V.ib1)) * 64'($signed(V.hy1[24:0]));
+            iir_sum = 64'($signed(VZ.ia10)) * 64'($signed(ya[24:0])) + 64'($signed(VZ.ia11)) * 64'($signed(VZ.hx1[24:0]))
+                    + 64'($signed(VZ.ib1)) * 64'($signed(VZ.hy1[24:0]));
     end
 
     // ---------------------------------------------------------------- all stages
@@ -586,11 +704,23 @@ module swp30
         if (rst) begin
             st <= E_INIT;
             icnt <= 0;
+            cc <= 0;
+            megbusy <= 0;
+            smp_pend <= 0;
             sample_counter <= 0;
             seed <= RAND_SEED;
             keyon_mask <= 0;
             internal_adr <= 0;
-            f1st <= F1_IDLE; f2st <= F2_A; cst <= C_IDLE; mst <= M_IDLE; pst <= P_IDLE;
+            bk_sample_counter <= 0;
+            bk_seed <= RAND_SEED;
+            bk_keyon_mask <= 0;
+            bk_internal_adr <= 0;
+            for (int i = 0; i < 10; i++) melo_old[i] <= 0;
+            dac_out1[0] <= 0; dac_out1[1] <= 0;
+            for (int i = 0; i < 32; i++) mix_out1[i] <= 0;
+            smp_chip <= 0;
+            f1st <= F1_IDLE; f2st <= F2_A; mst <= M_IDLE; pst <= P_IDLE;
+            xst <= X_IDLE; yst <= Y_IDLE; zst <= Z_IDLE; x_full <= 0; y_full <= 0;
             fq_w <= 0; fq_r <= 0; fq_n <= 0;
             dq_w <= 0; dq_r <= 0; dcnt <= 0; dq_n <= 0; cdone <= 0; m2v <= 0;
             rq_w <= 0; rq_r <= 0; rq_n <= 0;
@@ -609,13 +739,46 @@ module swp30
                     z.env_level = 16'h3fff;
                     z.env_mode = RELEASE;
                     vwa <= icnt[5:0]; vwd <= z; vwe <= 1;
-                    mwa <= icnt; mclr <= 1;
+                    mwa <= icnt[6:0]; mclr <= 1;
+                    cc <= PAIR && icnt[7];
                     icnt <= icnt + 1;
-                    if (icnt == 7'd127) st <= E_IDLE;
+                    if (icnt == 8'(128 * NCHIP - 1)) st <= E_INI2;
                 end
+                E_INI2: begin cc <= 0; st <= E_IDLE; end   // after the last clear (in chip cc)
                 E_IDLE: if (cmd_valid) begin
-                    if (cmd_n > sample_counter) begin go <= 1; cdone <= 0; xi <= 0; st <= E_RUN; end
-                    else st <= E_CMD;
+                    logic x, y;
+                    logic [31:0] scx, scm, scs;
+                    x = PAIR && cmd_chip;
+                    scm = (PAIR && cc) ? bk_sample_counter : sample_counter;
+                    scs = cc ? sample_counter : bk_sample_counter;
+                    scx = x ? scs : scm;
+                    y = PAIR && scm > scs;           // the next sample is the master's unless it is ahead
+                    // a chip's sample may start while its MEG still runs the sample before: X waits
+                    // for the MEG before it draws from the seed, the mixer before it takes the MEG's
+                    // returns (and so the sample's end, which replaces the MEG's sends)
+                    if (cmd_n > scx) begin
+                        if (y != cc) st <= E_SWAP;
+                        else begin
+                            go <= 1; cdone <= 0; xi <= 0; st <= E_RUN;
+                            // the MELI inputs of this sample (NCHIP = 2; else written by commands)
+                            if (PAIR) for (int i = 0; i < 16; i++)
+                                if (!cc) meli[i] <= i < 14 ? melo_clamp(mix_out1[i]) : 32'd0;
+                                else meli[i] <= (i <= 5 || i == 8 || i == 9) ? melo_clamp(melo_old[i]) : 32'd0;
+                        end
+                    end else if (!megbusy[x] || !(is_meg_reg(cmd_addr) || (cmd_kind == CMD_WRITE && cmd_addr == 12'h20e))) begin
+                        // only the MEG's registers and keyon (the seed) wait for the chip's MEG
+                        if (x != cc) st <= E_SWAP;
+                        else st <= E_CMD;
+                    end
+                end
+                // NCHIP = 2: the other chip becomes the active one
+                E_SWAP: begin
+                    cc <= !cc;
+                    sample_counter <= bk_sample_counter; bk_sample_counter <= sample_counter;
+                    seed <= bk_seed; bk_seed <= seed;
+                    keyon_mask <= bk_keyon_mask; bk_keyon_mask <= keyon_mask;
+                    internal_adr <= bk_internal_adr; bk_internal_adr <= internal_adr;
+                    st <= E_IDLE;
                 end
                 E_CMD: begin
                     case (cmd_kind)
@@ -751,14 +914,26 @@ module swp30
                 // one sample: the stages run until the last mixer input is in
                 E_RUN: if (cdone && xi == 6'd32 && mst == M_IDLE && mq_n == 0 && !m2v) st <= E_MEND;
                 E_MEND: begin
-                    for (int i = 0; i < 32; i++) begin mix_out[i] <= acc[i]; acc[i] <= 0; end
-                    dac_out[0] <= adc(mdac[0]); dac_out[1] <= adc(mdac[1]);
+                    for (int i = 0; i < 32; i++) acc[i] <= 0;
+                    if (!cc) begin
+                        for (int i = 0; i < 10; i++) melo_old[i] <= mix_out[i];
+                        for (int i = 0; i < 32; i++) mix_out[i] <= acc[i];
+                        dac_out[0] <= adc(mdac0[0]); dac_out[1] <= adc(mdac0[1]);
+                    end else begin
+                        for (int i = 0; i < 32; i++) mix_out1[i] <= acc[i];
+                        dac_out1[0] <= adc(mdac1[0]); dac_out1[1] <= adc(mdac1[1]);
+                    end
                     sample_counter <= sample_counter + 1;
                     st <= E_MEG0;
                 end
-                // the MEG program, on the sends in mix_out[16:31] and the new sample counter
-                E_MEG0: begin meg_run <= 1; st <= E_MEG1; end
-                E_MEG1: if (meg_done) begin seed <= meg_seed; smp_valid <= 1; st <= E_IDLE; end
+                // the MEG program, on the sends in mix_out[16:31] and the new sample counter; with
+                // NCHIP = 2 it runs while the datapath goes on with the other chip
+                E_MEG0: begin
+                    meg_run <= 1;
+                    if (PAIR) begin megbusy[cc] <= 1; st <= E_IDLE; end
+                    else st <= E_MEG1;
+                end
+                E_MEG1: if (meg_done0) begin seed <= meg_seed0; smp_valid <= 1; st <= E_IDLE; end
                 // a MEG register
                 E_MRA: if (ra_done) begin
                     if (cmd_kind == CMD_READ) rd_data <= ra_rdata;
@@ -930,240 +1105,286 @@ module swp30
                 default: f2st <= F2_A;
             endcase
 
-            // ============================================== C: one voice
-            case (cst)
-                C_IDLE: if (go) begin
-                    cch <= 0; vra <= 0; vage <= 0;
-                    pst <= P_W;
-                    cst <= C_A;
-                end
-                C_A: if (pst == P_RDY && rq_n != 0) begin
-                    rq_pop = 1;
-                    if (cch != 6'd63) begin vra <= cch + 1; vage <= 0; pst <= P_W; end
-                    else pst <= P_IDLE;
-                    if (psil) begin
-                        // silent: the pitch EG only, output 0
-                        vwa <= cch; vwd <= Pv; vwe <= 1;
-                        vo_valid <= 1; vo_chan <= cch; vo_data <= 0;
-                        if (cch == 6'd63) begin cdone <= 1; cst <= C_IDLE; end
-                        else cch <= cch + 1;
-                    end else begin
-                        voice_t m;
-                        m = Pv;
-                        if (rqh.upd) begin
-                            m.ds0 = rqh.ds0; m.ds1 = rqh.ds1; m.ds2 = rqh.ds2; m.ds3 = rqh.ds3;
-                            m.dpcm_delta = rqh.delta; m.dpcm_pos = rqh.dpos;
-                        end
-                        V <= m;
-                        lfo_p <= lfo_p_r;
-                        lfo_a <= lfo_a_r;
-                        pbase <= pbase_r;
-                        pe <= pe_r;
-                        t0n <= t0n_r; t1n <= t1n_r; t1i <= t1i_r; t0i <= t0i_r;
-                        sv[0] <= $signed(rqh.sv0); sv[1] <= $signed(rqh.sv1);
-                        sv[2] <= $signed(rqh.sv2); sv[3] <= $signed(rqh.sv3);
-                        cst <= C_B;
+            // ============================================== C: X, Y, Z (one voice each)
+            begin : cstages
+                logic y_take, z_take, x_set, y_set;
+                z_take = zst == Z_IDLE && y_full;
+                y_take = yst == Y_IDLE && x_full && (!y_full || z_take);
+                x_set = 0; y_set = 0;
+
+                // ---------------------------------------- X: load, then interpolation etc. (C_A, C_B)
+                case (xst)
+                    X_IDLE: if (go) begin
+                        xch <= 0; vra <= 0; vage <= 0;
+                        pst <= P_W;
+                        xst <= X_A;
                     end
-                end
-                // interpolation and pitch step; filter glides; p2 * B of both stages; LFO
-                C_B: begin
-                    logic signed [31:0] racc, r, pd, ps;
-                    logic signed [15:0] res, a0, a1, a2, a3;
-                    logic [31:0] tgt, cur, rr;
-                    logic signed [31:0] t2, c2, r2;
-                    logic [6:0] code;
-                    logic [31:0] pa, pb;
-                    logic [17:0] pc, nc;
-                    if (V.done) s1 <= $signed(V.last_smp);
-                    else begin
-                        // -T0[~i]*v0 + T1[~i]*v1 + T1[i]*v2 - T0[i]*v3 (v0 = 0 on the first sample;
-                        // backwards non-compressed samples reversed)
-                        a0 = (rev && fmt != 2'd3) ? sv[3] : sv[0];
-                        a1 = (rev && fmt != 2'd3) ? sv[2] : sv[1];
-                        a2 = (rev && fmt != 2'd3) ? sv[1] : sv[2];
-                        a3 = (rev && fmt != 2'd3) ? sv[0] : sv[3];
-                        if (V.first_smp) a0 = 0;
-                        racc = 32'($signed({1'b0, t1n})) * 32'(a1) + 32'($signed({1'b0, t1i})) * 32'(a2)
-                             - 32'($signed({1'b0, t0n})) * 32'(a0) - 32'($signed({1'b0, t0i})) * 32'(a3);
-                        r = racc >>> 10;
-                        res = r < -32'sh8000 ? -16'sh8000 : r > 32'sh7fff ? 16'sh7fff : 16'(r);
-                        s1 <= res;
-                        pd = $signed(V.pos_dec) + $signed(pstep);
-                        ps = $signed(V.pos);
-                        if (pd >= 32'sh8000) begin
-                            V.first_smp <= 0;
-                            ps = ps + (pd >>> 15);
-                            if (!V.ft_active && ps >= 0) V.ft_active <= 1;
-                            pd = pd & 32'h7fff;
-                            if (ps >= $signed(loop_size)) begin
-                                if (!(V.loop[31] || V.start[30])) begin
-                                    ps = ps - $signed(loop_size);
-                                    pd = pd + ((V.start >>> 15) & 32'h7e00);
-                                    if (pd >= 32'sh8000) ps = ps + 1;
-                                    pd = pd & 32'h7fff;
-                                    V.dpcm_pos <= V.dpcm_pos - loop_size;
-                                end else begin
-                                    V.done <= 1;
-                                    V.last_smp <= res;
-                                    V.rel_glo <= V.rel_glo | 16'hff00;
-                                    V.env_mode <= RELEASE;
+                    X_A: if (pst == P_RDY && rq_n != 0 && (!x_full || y_take)) begin
+                        rq_pop = 1;
+                        if (xch != 6'd63) begin vra <= xch + 1; vage <= 0; pst <= P_W; end
+                        else pst <= P_IDLE;
+                        if (psil) begin
+                            // silent: the pitch EG only, output 0 (through Y and Z as it is)
+                            VX <= Pv; xsil <= 1; x_set = 1; xcho <= xch;
+                            if (xch == 6'd63) xst <= X_IDLE;
+                            else xch <= xch + 1;
+                        end else begin
+                            voice_t m;
+                            m = Pv;
+                            if (rqh.upd) begin
+                                m.ds0 = rqh.ds0; m.ds1 = rqh.ds1; m.ds2 = rqh.ds2; m.ds3 = rqh.ds3;
+                                m.dpcm_delta = rqh.delta; m.dpcm_pos = rqh.dpos;
+                            end
+                            VX <= m;
+                            xsil <= 0;
+                            lfo_p <= lfo_p_r;
+                            lfo_a_x <= lfo_a_r;
+                            pbase <= pbase_r;
+                            pe <= pe_r;
+                            t0n <= t0n_r; t1n <= t1n_r; t1i <= t1i_r; t0i <= t0i_r;
+                            sv[0] <= $signed(rqh.sv0); sv[1] <= $signed(rqh.sv1);
+                            sv[2] <= $signed(rqh.sv2); sv[3] <= $signed(rqh.sv3);
+                            xst <= X_B;
+                        end
+                    end
+                    // interpolation and pitch step; filter glides; p2 * B of both stages; LFO
+                    X_B: if (!(megbusy[cc] && VX.lfo_tsp[15:14] == 2'd3
+                                   && (((VX.lfo_counter ^ (VX.lfo_counter + {12'd0, VX.lfo_tsp[13:8]})) & 18'h3fe00) != 0
+                                       || ((VX.lfo_counter + {12'd0, VX.lfo_tsp[13:8]}) & 18'h3fc0) == 18'h2000))) begin
+                        logic signed [31:0] racc, r, pd, ps;
+                        logic signed [15:0] res, a0, a1, a2, a3;
+                        logic [31:0] tgt, cur, rr;
+                        logic signed [31:0] t2, c2, r2;
+                        logic [6:0] code;
+                        logic [31:0] pa, pb;
+                        logic [17:0] pc, nc;
+                        if (VX.done) s1x <= $signed(VX.last_smp);
+                        else begin
+                            // -T0[~i]*v0 + T1[~i]*v1 + T1[i]*v2 - T0[i]*v3 (v0 = 0 on the first sample;
+                            // backwards non-compressed samples reversed)
+                            a0 = (rev && fmt != 2'd3) ? sv[3] : sv[0];
+                            a1 = (rev && fmt != 2'd3) ? sv[2] : sv[1];
+                            a2 = (rev && fmt != 2'd3) ? sv[1] : sv[2];
+                            a3 = (rev && fmt != 2'd3) ? sv[0] : sv[3];
+                            if (VX.first_smp) a0 = 0;
+                            racc = 32'($signed({1'b0, t1n})) * 32'(a1) + 32'($signed({1'b0, t1i})) * 32'(a2)
+                                 - 32'($signed({1'b0, t0n})) * 32'(a0) - 32'($signed({1'b0, t0i})) * 32'(a3);
+                            r = racc >>> 10;
+                            res = r < -32'sh8000 ? -16'sh8000 : r > 32'sh7fff ? 16'sh7fff : 16'(r);
+                            s1x <= res;
+                            pd = $signed(VX.pos_dec) + $signed(pstep);
+                            ps = $signed(VX.pos);
+                            if (pd >= 32'sh8000) begin
+                                VX.first_smp <= 0;
+                                ps = ps + (pd >>> 15);
+                                if (!VX.ft_active && ps >= 0) VX.ft_active <= 1;
+                                pd = pd & 32'h7fff;
+                                if (ps >= $signed(loop_size)) begin
+                                    if (!(VX.loop[31] || VX.start[30])) begin
+                                        ps = ps - $signed(loop_size);
+                                        pd = pd + ((VX.start >>> 15) & 32'h7e00);
+                                        if (pd >= 32'sh8000) ps = ps + 1;
+                                        pd = pd & 32'h7fff;
+                                        VX.dpcm_pos <= VX.dpcm_pos - loop_size;
+                                    end else begin
+                                        VX.done <= 1;
+                                        VX.last_smp <= res;
+                                        VX.rel_glo <= VX.rel_glo | 16'hff00;
+                                        VX.env_mode <= RELEASE;
+                                    end
                                 end
                             end
+                            VX.pos <= ps;
+                            VX.pos_dec <= pd;
                         end
-                        V.pos <= ps;
-                        V.pos_dec <= pd;
-                    end
-                    // filter 1 glide
-                    tgt = {5'd0, V.f1a[10:0], 16'd0};
-                    cur = V.fcur;
-                    if (cur != tgt) begin
-                        code = V.lvl1[14:8];
-                        rr = (32'd8 + {29'd0, code[2:0]}) << (5'(code[6:3]) + 5'd2);
-                        if (cur < tgt) cur = (tgt - cur <= rr) ? tgt : cur + rr;
-                        else cur = (cur - tgt <= rr) ? tgt : cur - rr;
-                        V.fcur <= cur;
-                        V.p1_1 <= filter_p1(cur >> 16);
-                    end
-                    // filter 2 glide
-                    t2 = filter_2_target(V.f2a);
-                    c2 = $signed(V.fcur2);
-                    if (c2 != t2) begin
-                        code = V.lvl2[14:8];
-                        r2 = $signed((32'd8 + {29'd0, code[2:0]}) << (5'(code[6:3]) + 5'd2)) * 3 / 2;
-                        if (c2 < t2) c2 = (t2 - c2 <= r2) ? t2 : c2 + r2;
-                        else c2 = (c2 - t2 <= r2) ? t2 : c2 - r2;
-                        V.fcur2 <= c2;
-                        V.p1_2 <= filter_p1(c2 < 0 ? 32'd0 : 32'(c2 >>> 16));
-                    end
-                    f2on <= ({1'b0, V.f2a[14:11], 11'd0} | (c2 < 0 ? 16'd0 : 16'(c2 >>> 16))) != 0;
-                    pa = V.f1a[12] ? 32'(V.p2) : 32'h80;
-                    pb = V.f2a[12] ? 32'(V.p2) : 32'h80;
-                    p2a <= pa; p2b <= pb;
-                    p2B1 <= m2a_p;
-                    p2B2 <= mul_p2(pb, $signed(V.f2_b));
-                    // LFO
-                    pc = V.lfo_counter;
-                    nc = pc + {12'd0, V.lfo_tsp[13:8]};
-                    if ((nc & 18'h3fc0) == 18'h2000) nc = nc + 18'h40;
-                    V.lfo_counter <= nc;
-                    case (V.lfo_tsp[15:14])
-                        2'd0: V.lfo_state <= nc[17:6];
-                        2'd1: V.lfo_state <= tri_state(nc);
-                        2'd2: V.lfo_state <= nc[17] ? 12'hfff : 12'h000;
-                        default: if (((pc ^ nc) & 18'h3fe00) != 0) begin
-                            V.lfo_state <= 12'(rand_val(rand_next(seed)));
-                            seed <= rand_next(seed);
+                        // filter 1 glide
+                        tgt = {5'd0, VX.f1a[10:0], 16'd0};
+                        cur = VX.fcur;
+                        if (cur != tgt) begin
+                            code = VX.lvl1[14:8];
+                            rr = (32'd8 + {29'd0, code[2:0]}) << (5'(code[6:3]) + 5'd2);
+                            if (cur < tgt) cur = (tgt - cur <= rr) ? tgt : cur + rr;
+                            else cur = (cur - tgt <= rr) ? tgt : cur - rr;
+                            VX.fcur <= cur;
+                            VX.p1_1 <= filter_p1(cur >> 16);
                         end
-                    endcase
-                    stg <= 0;
-                    fy0 <= 0;
-                    if ((V.f1a & 16'h7fff) != 0) cst <= C_F0;
-                    else cst <= C_Q;
-                end
-                C_Q: begin                       // filter 1 off: fv1 only
-                    fv1 <= fvol(V.lvl1[7:0], 32'(s1) <<< 6);
-                    cst <= C_R;
-                end
-                // one filter stage: Chamberlin (three products, two after p2 * B) or an IIR form
-                C_F0: begin
-                    if (!stg) fv1 <= fvol(V.lvl1[7:0], 32'(s1) <<< 6);
-                    fPh <= m1_p;
-                    if (!fiir) begin
-                        fH <= f_h;
-                        cst <= C_F1;
-                    end else begin
-                        fPq <= m2a_p;
-                        cst <= C_F2;
-                    end
-                end
-                C_F1: begin                      // Chamberlin: B' and p1 * B'
-                    fB <= f_b;
-                    fPh <= m1_p;
-                    cst <= C_F2;
-                end
-                C_F2: begin
-                    logic signed [31:0] y, nl, nn, base;
-                    if (!fiir) begin
-                        nn = fH + $signed(fl);
-                        nl = $signed(fl) + 32'(fPh >>> 16);
-                        case (stg ? V.f2a[15:14] : V.f1a[15:14])
-                            2'd0: y = nl;
-                            2'd1: y = fB;
-                            2'd2: y = fH;
-                            default: y = nn;
+                        // filter 2 glide
+                        t2 = filter_2_target(VX.f2a);
+                        c2 = $signed(VX.fcur2);
+                        if (c2 != t2) begin
+                            code = VX.lvl2[14:8];
+                            r2 = $signed((32'd8 + {29'd0, code[2:0]}) << (5'(code[6:3]) + 5'd2)) * 3 / 2;
+                            if (c2 < t2) c2 = (t2 - c2 <= r2) ? t2 : c2 + r2;
+                            else c2 = (c2 - t2 <= r2) ? t2 : c2 - r2;
+                            VX.fcur2 <= c2;
+                            VX.p1_2 <= filter_p1(c2 < 0 ? 32'd0 : 32'(c2 >>> 16));
+                        end
+                        f2onx <= ({1'b0, VX.f2a[14:11], 11'd0} | (c2 < 0 ? 16'd0 : 16'(c2 >>> 16))) != 0;
+                        pa = VX.f1a[12] ? 32'(VX.p2) : 32'h80;
+                        pb = VX.f2a[12] ? 32'(VX.p2) : 32'h80;
+                        p2ax <= pa; p2bx <= pb;
+                        p2B1x <= mul_p2(pa, $signed(VX.f1_b));
+                        p2B2x <= mul_p2(pb, $signed(VX.f2_b));
+                        // LFO
+                        pc = VX.lfo_counter;
+                        nc = pc + {12'd0, VX.lfo_tsp[13:8]};
+                        if ((nc & 18'h3fc0) == 18'h2000) nc = nc + 18'h40;
+                        VX.lfo_counter <= nc;
+                        case (VX.lfo_tsp[15:14])
+                            2'd0: VX.lfo_state <= nc[17:6];
+                            2'd1: VX.lfo_state <= tri_state(nc);
+                            2'd2: VX.lfo_state <= nc[17] ? 12'hfff : 12'h000;
+                            default: if (((pc ^ nc) & 18'h3fe00) != 0) begin
+                                VX.lfo_state <= 12'(rand_val(rand_next(seed)));
+                                seed <= rand_next(seed);
+                            end
                         endcase
-                        if (!stg) begin V.f1_h <= fH; V.f1_b <= fB; V.f1_n <= nn; V.f1_l <= nl; end
-                        else begin V.f2_h <= fH; V.f2_b <= fB; V.f2_n <= nn; V.f2_l <= nl; end
-                    end else begin
-                        case (fmode)
-                            4'h2:  base = $signed(fyy0);
-                            4'h3:  base = 2 * $signed(fyy0) - $signed(fyy1);
-                            4'h6:  base = ((fu - $signed(fx1)) <<< (stg ? 0 : 6)) + $signed(fyy0);
-                            4'h7:  base = ((fu - $signed(fx1)) <<< (stg ? 0 : 6)) + 2 * $signed(fyy0) - $signed(fyy1);
-                            4'ha, 4'he: base = ((fu - 2 * $signed(fx1) + $signed(fx2)) <<< (stg ? 0 : 6)) + $signed(fyy0);
-                            default: base = ((fu - 2 * $signed(fx1) + $signed(fx2)) <<< (stg ? 0 : 6)) + 2 * $signed(fyy0) - $signed(fyy1);
-                        endcase
-                        y = base + 32'(fPh >>> 16) + (fmode[0] ? 32'(fPq >>> 7) : 32'd0);
-                        if (!stg) begin V.f1_x2 <= fx1; V.f1_x1 <= fu; V.f1_y1 <= fyy0; V.f1_y0 <= y; end
-                        else begin V.f2_x2 <= fx1; V.f2_x1 <= fu; V.f2_y1 <= fyy0; V.f2_y0 <= y; end
+                        xf1on <= (VX.f1a & 16'h7fff) != 0;
+                        x_set = 1; xcho <= xch;
+                        if (xch == 6'd63) xst <= X_IDLE;
+                        else begin xch <= xch + 1; xst <= X_A; end
                     end
-                    fy0 <= y;
-                    if (!stg && f2on) begin
-                        y0_1 <= y;
-                        stg <= 1;
-                        cst <= C_F0;
-                    end else cst <= C_R;
-                end
-                // filter result; the envelope step (after the pitch step, which may start the release)
-                C_R: begin
-                    logic signed [31:0] r;
-                    eres <= env_res;
-                    V.env_level <= env_lvl_n;
-                    V.env_mode <= env_mode_n;
-                    r = fv1 + $signed(fvol(V.lvl2[7:0], fy0));
-                    if (r < -32'sh400000) r = -32'sh400000;
-                    else if (r > 32'sh3fffff) r = 32'sh3fffff;
-                    s2 <= r;
-                    cst <= C_I1;
-                end
-                // IIR pair: three products, then three (s2 and the states are clamped to 24 bits)
-                C_I1: begin
-                    logic signed [63:0] a;
-                    a = iir_sum;
-                    a = a >>> 13;
-                    ya <= a < -64'sh800000 ? -32'sh800000 : a > 64'sh7fffff ? 32'sh7fffff : 32'(a);
-                    cst <= C_I2;
-                end
-                C_I2: begin
-                    logic signed [63:0] a;
-                    logic signed [31:0] c;
-                    a = iir_sum;
-                    a = a >>> 13;
-                    c = a < -64'sh800000 ? -32'sh800000 : a > 64'sh7fffff ? 32'sh7fffff : 32'(a);
-                    s3 <= c;
-                    V.hx0 <= s2; V.hy0 <= ya; V.hx1 <= ya; V.hy1 <= c;
-                    cst <= C_V;
-                end
-                // volume, write back, to the mixer
-                C_V: if (mq_n != 3'd4) begin
-                    logic [31:0] lv, mul;
-                    logic signed [63:0] p;
-                    logic signed [31:0] s4;
-                    lv = 32'(eres) + lfo_a;
-                    if (lv >= 32'h3fff) s4 = 0;
-                    else begin
-                        mul = (32'h4000000 - ({22'd0, lv[9:0]} << 15)) >> lv[13:10];
-                        p = 64'($signed(s3[24:0])) * 64'($signed({1'b0, mul[26:0]}));
-                        s4 = 32'(p >>> 26);
+                    default: xst <= X_IDLE;
+                endcase
+
+                // ---------------------------------------- Y: the filter stages and the envelope
+                case (yst)
+                    Y_IDLE: if (y_take) begin
+                        VY <= VX; ych <= xcho;
+                        ysil <= xsil;
+                        s1 <= s1x; p2a <= p2ax; p2b <= p2bx; p2B1 <= p2B1x; p2B2 <= p2B2x; f2on <= f2onx;
+                        lfo_a_y <= lfo_a_x;
+                        stg <= 0;
+                        fy0 <= 0;
+                        if (xsil) y_set = 1;
+                        else if (xf1on) yst <= Y_F0;
+                        else yst <= Y_Q;
                     end
-                    vwa <= cch; vwd <= V; vwe <= 1;
-                    vo_valid <= 1; vo_chan <= cch; vo_data <= s4;
-                    if (s4 != 0) begin mq_push = 1; mq_di = {1'b0, cch}; mq_dv = s4; end
-                    if (cch == 6'd63) begin cdone <= 1; cst <= C_IDLE; end
-                    else begin cch <= cch + 1; cst <= C_A; end
-                end
-                default: cst <= C_IDLE;
-            endcase
+                    Y_Q: begin                       // filter 1 off: fv1 only
+                        fv1 <= fvol(VY.lvl1[7:0], 32'(s1) <<< 6);
+                        yst <= Y_R;
+                    end
+                    // one filter stage: Chamberlin (three products, two after p2 * B) or an IIR form
+                    Y_F0: begin
+                        if (!stg) fv1 <= fvol(VY.lvl1[7:0], 32'(s1) <<< 6);
+                        fPh <= m1_p;
+                        if (!fiir) begin
+                            fH <= f_h;
+                            yst <= Y_F1;
+                        end else begin
+                            fPq <= m2a_p;
+                            yst <= Y_F2;
+                        end
+                    end
+                    Y_F1: begin                      // Chamberlin: B' and p1 * B'
+                        fB <= f_b;
+                        fPh <= m1_p;
+                        yst <= Y_F2;
+                    end
+                    Y_F2: begin
+                        logic signed [31:0] y, nl, nn, base;
+                        if (!fiir) begin
+                            nn = fH + $signed(fl);
+                            nl = $signed(fl) + 32'(fPh >>> 16);
+                            case (stg ? VY.f2a[15:14] : VY.f1a[15:14])
+                                2'd0: y = nl;
+                                2'd1: y = fB;
+                                2'd2: y = fH;
+                                default: y = nn;
+                            endcase
+                            if (!stg) begin VY.f1_h <= fH; VY.f1_b <= fB; VY.f1_n <= nn; VY.f1_l <= nl; end
+                            else begin VY.f2_h <= fH; VY.f2_b <= fB; VY.f2_n <= nn; VY.f2_l <= nl; end
+                        end else begin
+                            case (fmode)
+                                4'h2:  base = $signed(fyy0);
+                                4'h3:  base = 2 * $signed(fyy0) - $signed(fyy1);
+                                4'h6:  base = ((fu - $signed(fx1)) <<< (stg ? 0 : 6)) + $signed(fyy0);
+                                4'h7:  base = ((fu - $signed(fx1)) <<< (stg ? 0 : 6)) + 2 * $signed(fyy0) - $signed(fyy1);
+                                4'ha, 4'he: base = ((fu - 2 * $signed(fx1) + $signed(fx2)) <<< (stg ? 0 : 6)) + $signed(fyy0);
+                                default: base = ((fu - 2 * $signed(fx1) + $signed(fx2)) <<< (stg ? 0 : 6)) + 2 * $signed(fyy0) - $signed(fyy1);
+                            endcase
+                            y = base + 32'(fPh >>> 16) + (fmode[0] ? 32'(fPq >>> 7) : 32'd0);
+                            if (!stg) begin VY.f1_x2 <= fx1; VY.f1_x1 <= fu; VY.f1_y1 <= fyy0; VY.f1_y0 <= y; end
+                            else begin VY.f2_x2 <= fx1; VY.f2_x1 <= fu; VY.f2_y1 <= fyy0; VY.f2_y0 <= y; end
+                        end
+                        fy0 <= y;
+                        if (!stg && f2on) begin
+                            y0_1 <= y;
+                            stg <= 1;
+                            yst <= Y_F0;
+                        end else yst <= Y_R;
+                    end
+                    // filter result; the envelope step (after the pitch step, which may start the release)
+                    Y_R: if (!y_full || z_take) begin
+                        logic signed [31:0] r;
+                        eresy <= env_res;
+                        VY.env_level <= env_lvl_n;
+                        VY.env_mode <= env_mode_n;
+                        r = fv1 + $signed(fvol(VY.lvl2[7:0], fy0));
+                        if (r < -32'sh400000) r = -32'sh400000;
+                        else if (r > 32'sh3fffff) r = 32'sh3fffff;
+                        s2y <= r;
+                        y_set = 1;
+                        yst <= Y_IDLE;
+                    end
+                    default: yst <= Y_IDLE;
+                endcase
+
+                // ---------------------------------------- Z: IIR pair, volume, write back
+                case (zst)
+                    Z_IDLE: if (z_take) begin
+                        if (ysil) begin
+                            vwa <= ych; vwd <= VY; vwe <= 1;
+                            vo_valid <= 1; vo_chan <= ych; vo_data <= 0;
+                            if (ych == 6'd63) cdone <= 1;
+                        end else begin
+                            VZ <= VY; zch <= ych;
+                            s2 <= s2y; eres <= eresy; lfo_a <= lfo_a_y;
+                            zst <= Z_I1;
+                        end
+                    end
+                    // IIR pair: three products, then three (s2 and the states are clamped to 24 bits)
+                    Z_I1: begin
+                        logic signed [63:0] a;
+                        a = iir_sum;
+                        a = a >>> 13;
+                        ya <= a < -64'sh800000 ? -32'sh800000 : a > 64'sh7fffff ? 32'sh7fffff : 32'(a);
+                        zst <= Z_I2;
+                    end
+                    Z_I2: begin
+                        logic signed [63:0] a;
+                        logic signed [31:0] c;
+                        a = iir_sum;
+                        a = a >>> 13;
+                        c = a < -64'sh800000 ? -32'sh800000 : a > 64'sh7fffff ? 32'sh7fffff : 32'(a);
+                        s3 <= c;
+                        VZ.hx0 <= s2; VZ.hy0 <= ya; VZ.hx1 <= ya; VZ.hy1 <= c;
+                        zst <= Z_V;
+                    end
+                    // volume, write back, to the mixer
+                    Z_V: if (mq_n != 3'd4) begin
+                        logic [31:0] lv, mul;
+                        logic signed [63:0] p;
+                        logic signed [31:0] s4;
+                        lv = 32'(eres) + lfo_a;
+                        if (lv >= 32'h3fff) s4 = 0;
+                        else begin
+                            mul = (32'h4000000 - ({22'd0, lv[9:0]} << 15)) >> lv[13:10];
+                            p = 64'($signed(s3[24:0])) * 64'($signed({1'b0, mul[26:0]}));
+                            s4 = 32'(p >>> 26);
+                        end
+                        vwa <= zch; vwd <= VZ; vwe <= 1;
+                        vo_valid <= 1; vo_chan <= zch; vo_data <= s4;
+                        if (s4 != 0) begin mq_push = 1; mq_di = {1'b0, zch}; mq_dv = s4; end
+                        if (zch == 6'd63) cdone <= 1;
+                        zst <= Z_IDLE;
+                    end
+                    default: zst <= Z_IDLE;
+                endcase
+
+                x_full <= (x_full && !y_take) || x_set;
+                y_full <= (y_full && !z_take) || y_set;
+            end
 
             // ============================================== P: prepare the next voice for C
             case (pst)
@@ -1201,7 +1422,7 @@ module swp30
                 M_IDLE: if (mq_n != 0) begin
                     mra <= mq_i[mq_r]; min_val <= mq_v[mq_r]; mq_pop = 1;
                     mst <= M_W;
-                end else if (st == E_RUN && !go && xi != 6'd32) begin
+                end else if (st == E_RUN && !go && xi != 6'd32 && !megbusy[cc]) begin
                     mra <= 7'h40 + 7'(xi); min_val <= xi < 6'd16 ? megm[xi[3:0]] : meli[xi[3:0]];
                     xi <= xi + 1;
                     mst <= M_W;
@@ -1234,7 +1455,7 @@ module swp30
                     // the next input: its entry is read in group 1, decoded in group 3
                     if (mgrp == 2'd1 && mq_n != 0) begin
                         mra <= mq_i[mq_r]; nval <= mq_v[mq_r]; mq_pop = 1; mnext <= 1;
-                    end else if (mgrp == 2'd1 && xi != 6'd32 && st == E_RUN) begin
+                    end else if (mgrp == 2'd1 && xi != 6'd32 && st == E_RUN && !megbusy[cc]) begin
                         mra <= 7'h40 + 7'(xi); nval <= xi < 6'd16 ? megm[xi[3:0]] : meli[xi[3:0]];
                         xi <= xi + 1; mnext <= 1;
                     end
@@ -1247,6 +1468,27 @@ module swp30
                 end
                 default: mst <= M_IDLE;
             endcase
+
+            // ============================================== NCHIP = 2: a chip's MEG ends its program
+            // (its seed back to the chip, wherever its registers are; one smp_valid a clock)
+            if (PAIR) begin
+                logic [1:0] dn;
+                dn = {meg_done1, meg_done0};
+                for (int k = 0; k < 2; k++)
+                    if (dn[k]) begin
+                        logic [31:0] ms;
+                        ms = k == 1 ? meg_seed1 : meg_seed0;
+                        megbusy[k] <= 0;
+                        smp_pend[k] <= 1;
+                        if (st == E_SWAP) begin
+                            if (1'(k) == cc) bk_seed <= ms;          // leaving: to the bank
+                            else seed <= ms;
+                        end else if (1'(k) == cc) seed <= ms;
+                        else bk_seed <= ms;
+                    end
+                if (smp_pend[0] && !dn[0]) begin smp_valid <= 1; smp_chip <= 0; smp_pend[0] <= 0; end
+                else if (smp_pend[1] && !dn[1]) begin smp_valid <= 1; smp_chip <= 1; smp_pend[1] <= 0; end
+            end
         end
 
         // FIFO bookkeeping
