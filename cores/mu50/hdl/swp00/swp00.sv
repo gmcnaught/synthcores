@@ -14,7 +14,8 @@
 //
 // Memories (request/acknowledge, one request outstanding, data with the acknowledge):
 //   wave ROM: 4 bytes from byte address wv_addr (22 bits, the ROM mirrors every 4 MB), byte
-//             wv_addr in wv_data[7:0]; unaligned addresses allowed.
+//             wv_addr in wv_data[7:0]; unaligned addresses allowed. wv_line is the channel
+//             asking (the CPU's waverom reads use the last channel), for a line cache.
 //   delay lines: 32-bit words, reverb 00000-1FFFF, chorus 20000-27FFF, variation 28000-47FFF.
 module swp00
     import swp00_pkg::*;
@@ -41,6 +42,7 @@ module swp00
 
     output logic        wv_req,
     output logic [21:0] wv_addr,
+    output logic [4:0]  wv_line,          // the channel reading (a cache hint; mu50_mem)
     input  logic        wv_ack,
     input  logic [31:0] wv_data,
 
@@ -125,7 +127,8 @@ module swp00
     logic [15:0] smp1;           // streaming output (s16)
     logic [31:0] kk, hh;         // filter: k (24.0) and h
     logic [24:0] mulv [7];
-    logic [2:0]  mix_i;
+    logic [31:0] mixp [7];       // the seven mix products of the channel, added in S_V_WB
+    logic        mix_add;
     logic [31:0] mix_s;          // filter output l
     logic [15:0] env_out;
     logic        wv_second;      // 12-bit format: second fetch
@@ -133,8 +136,6 @@ module swp00
     logic [31:0] dtgt;           // pos + 2: where read_8c stops
     logic [1:0]  dbyte;          // compressed format: byte of b0_3 being decoded
     logic [31:0] pdr;            // pos_dec + step + (fmod << 4)
-    logic [15:0] dsamp;          // compressed format: the decoded sample
-    logic [31:0] ddelta;         // and its delta before the decay
     logic [31:0] val0r, val1r;   // the two samples to interpolate
 
     // shared multiplier: 33 x 33 signed, product used the clock after the inputs are set
@@ -268,6 +269,7 @@ module swp00
     always_comb begin
         mix = acc;
     end
+    assign wv_line = chan;
 
     always_ff @(posedge clk) begin
         cmd_ready <= 1'b0;
@@ -276,6 +278,9 @@ module swp00
         vwe <= 1'b0;
         m_we <= 1'b0;
         meg_start <= 1'b0;
+        mix_add <= 1'b0;
+        if (mix_add)
+            for (int i = 0; i < 7; i++) acc[i] <= acc[i] + mixp[i];
         if (rst) begin
             st <= S_RESET;
             clr <= 8'h0;
@@ -304,10 +309,11 @@ module swp00
                     for (int i = 0; i < 7; i++) acc[i] <= 32'h0;
                     vaddr <= 5'd0;
                     st <= S_V_RD;
-                end else if (meg_pend && (cmd_kind == CMD_GEN || cmd_reg == 11'h004 ||
+                end else if (meg_pend && cmd_kind != CMD_GEN && (cmd_reg == 11'h004 ||
                                           (cmd_reg >= 11'h180 && cmd_reg < 11'h380))) begin
-                    // MEG constants, offsets and control (and the end of a run) wait for the
-                    // MEG to finish the samples before them
+                    // MEG constants, offsets and control wait for the MEG to finish the samples
+                    // before them. CMD_GEN does not: the next sample's channels then run while
+                    // the MEG does this one (a sample's output comes when its MEG pass ends)
                 end else begin
                     creg <= cmd_reg; cdata <= cmd_data; ckind <= cmd_kind;
                     if (cmd_kind == CMD_GEN) cmd_ready <= 1'b1;
@@ -468,9 +474,8 @@ module swp00
                     st <= S_V_VALS;
                 end
             end
-            // read_8c: dpcm_step over bytes until dpcm_pos == pos + 2, four bytes per fetch
             // read_8c: dpcm_step on each byte until dpcm_pos == pos + 2; four bytes a fetch,
-            // one byte a clock
+            // one byte a clock (S_V_DPCMC is no longer used)
             S_V_DPCM: if (wv_ack) begin
                 wv_req <= 1'b0;
                 b0_3 <= wv_data;
@@ -479,14 +484,10 @@ module swp00
             end
             S_V_DPCMB: begin : dpcm
                 logic [47:0] r;
-                r = dpcm_sample(v.format, v.dpcm_s1, v.dpcm_delta, b0_3[8*dbyte +: 8]);
-                dsamp <= r[47:32]; ddelta <= r[31:0];
-                st <= S_V_DPCMC;
-            end
-            S_V_DPCMC: begin : dpcm2
                 logic [31:0] p;
+                r = dpcm_sample(v.format, v.dpcm_s1, v.dpcm_delta, b0_3[8*dbyte +: 8]);
                 p = v.dpcm_pos + 32'd1;
-                v.dpcm_s0 <= v.dpcm_s1; v.dpcm_s1 <= dsamp; v.dpcm_delta <= dpcm_decay(v.format, ddelta);
+                v.dpcm_s0 <= v.dpcm_s1; v.dpcm_s1 <= r[47:32]; v.dpcm_delta <= dpcm_decay(v.format, r[31:0]);
                 v.dpcm_pos <= p;
                 dbyte <= dbyte + 2'd1;
                 st <= S_V_DPCMB;
@@ -598,22 +599,20 @@ module swp00
                 mulv[4] <= volume_mul(base + {20'h0, v.cho, 4'h0} + {20'h0, v.cpanr});
                 mulv[5] <= volume_mul(base + {20'h0, v.var_, 4'h0} + {20'h0, v.cpanl});
                 mulv[6] <= volume_mul(base + {20'h0, v.var_, 4'h0} + {20'h0, v.cpanr});
-                mix_i <= 3'd0;
                 st <= S_V_MIX;
             end
-            // seven products, one a clock: issue i, add i-1
+            // the seven products in one clock (seven multipliers), summed in S_V_WB
             S_V_MIX: begin
-                if (mix_i != 3'd0)
-                    acc[mix_i - 3'd1] <= acc[mix_i - 3'd1] + prod[55:24];
-                if (mix_i != 3'd7) begin
-                    mul_a <= {mix_s[31], mix_s}; mul_b <= {8'h0, mulv[mix_i]};
-                    mix_i <= mix_i + 3'd1;
-                end else begin
-                    v.cglo <= towards(v.cglo, v.tglo);
-                    v.cpanl <= towards(v.cpanl, v.tpanl);
-                    v.cpanr <= towards(v.cpanr, v.tpanr);
-                    st <= S_V_WB;
+                for (int i = 0; i < 7; i++) begin : mixp_
+                    logic signed [65:0] pp;
+                    pp = $signed({mix_s[31], mix_s}) * $signed({8'h0, mulv[i]});
+                    mixp[i] <= pp[55:24];
                 end
+                mix_add <= 1'b1;
+                v.cglo <= towards(v.cglo, v.tglo);
+                v.cpanl <= towards(v.cpanl, v.tpanl);
+                v.cpanr <= towards(v.cpanr, v.tpanr);
+                st <= S_V_WB;
             end
             S_V_WB: begin
                 vaddr <= chan; vwd <= v; vwe <= 1'b1;

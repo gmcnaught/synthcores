@@ -2,3 +2,4 @@
 # write log, number of SWP00 writes. MAME db140b2d + mame/patches/0001, ROM set mu50 (v1.05).
 basic 18 f19a8d2d159a7fb8 85748ecd662ba2ab 39507
 dump 18 de72eb906353280e 7a7614cf59f2deab 11254
+vibes 18 266e54911c8a53d3 243de06d4e98efb0 136788

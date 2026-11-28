@@ -33,6 +33,7 @@ module mu50_board #(
     // SWP00 memories (swp00.sv)
     output logic          wv_req,
     output logic [21:0]   wv_addr,
+    output logic [4:0]    wv_line,
     input  logic          wv_ack,
     input  logic [31:0]   wv_data,
     output logic          dm_req,
@@ -220,12 +221,33 @@ module mu50_board #(
     logic [7:0]    cmd_data, rd_data;
     logic [31:0]   mix [7];
 
+    // commands to the SWP00 go through a queue: the CPU's writes (and CMD_GEN) are posted, so
+    // the CPU runs on while the SWP00 catches up; a read waits for the queue to empty. The
+    // SWP00 sees the same commands in the same order, so its output does not change.
+    localparam int QD = 64;
+    logic [52:0]   cq [QD];           // {kind, n, reg, data}
+    logic [6:0]    cq_wp, cq_rp;
+    wire           cq_empty = cq_wp == cq_rp;
+    wire           cq_full = cq_wp - cq_rp == 7'(QD);
+    logic          q_push;
+    logic [52:0]   q_in;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            cq_wp <= 7'd0; cq_rp <= 7'd0;
+        end else begin
+            if (q_push) begin cq[cq_wp[5:0]] <= q_in; cq_wp <= cq_wp + 7'd1; end
+            if (cmd_ready) cq_rp <= cq_rp + 7'd1;
+        end
+    end
+    assign cmd_valid = !cq_empty;
+    assign {cmd_kind, cmd_n, cmd_reg, cmd_data} = cq[cq_rp[5:0]];
+
     swp00 snd (
         .clk, .rst,
         .cmd_valid, .cmd_kind, .cmd_n, .cmd_reg, .cmd_data, .cmd_ready, .rd_data,
         .smp_valid(sw_smp_valid), .smp_l, .smp_r, .sample_count,
         .mix_valid(), .mix,
-        .wv_req, .wv_addr, .wv_ack, .wv_data,
+        .wv_req, .wv_addr, .wv_line, .wv_ack, .wv_data,
         .dm_req, .dm_we, .dm_addr, .dm_wdata, .dm_ack, .dm_rdata
     );
     assign smp_valid = sw_smp_valid;
@@ -275,33 +297,28 @@ module mu50_board #(
         if (sb_target < sb_t) sb_target = sb_t;
     end
 
-    // CMD_GEN runs on its own: the CPU's ROM and RAM accesses go on while the SWP00 makes the
-    // sample; an SWP00 access waits for it (X_SWP_T)
-    logic gen_busy;
+    // CMD_GEN (queued) keeps the SWP00 at the CPU's time while the CPU's ROM and RAM accesses
+    // go on; an SWP00 access first brings the time base to its time (X_SWP_T)
     wire  in_swp = x == X_SWP_T || x == X_SWP || x == X_SWP_W;
+    wire  x_push = x == X_SWP && (ext_we ? !cq_full : cq_empty);
+    wire  gen_push = !in_swp && !(x == X_IDLE && ext_req && is_swp) && sb_ready &&
+                     sb_k + 32'd1 > sb_sent && !cq_full;
+    always_comb begin
+        q_push = x_push || gen_push;
+        if (x_push)
+            q_in = {ext_we ? CMD_WRITE : CMD_READ, sb_k + 32'd1,
+                    ext_word ? {ext_addr[10:1], second} : ext_addr[10:0],
+                    ext_word ? (second ? ext_wdata[7:0] : ext_wdata[15:8]) : ext_wdata[7:0]};
+        else
+            q_in = {CMD_GEN, sb_k + 32'd1, 11'h0, 8'h0};
+    end
 
     always_ff @(posedge clk) begin
         ram_we_hi <= 1'b0;
         ram_we_lo <= 1'b0;
-        if (rst) begin
-            gen_busy <= 1'b0;
-        end else if (gen_busy) begin
-            if (cmd_ready) begin
-                cmd_valid <= 1'b0;
-                gen_busy <= 1'b0;
-            end
-        end else if (!in_swp && !(x == X_IDLE && ext_req && is_swp) && sb_ready &&
-                     sb_k + 32'd1 > sb_sent && !cmd_valid) begin
-            // keep the SWP00 at the CPU's time
-            cmd_valid <= 1'b1;
-            cmd_kind <= CMD_GEN;
-            cmd_n <= sb_k + 32'd1;
-            sb_sent <= sb_k + 32'd1;
-            gen_busy <= 1'b1;
-        end
+        if (!rst && gen_push && !x_push) sb_sent <= sb_k + 32'd1;
         if (rst) begin
             x <= X_IDLE;
-            cmd_valid <= 1'b0;
             sb_sent <= 32'd0;
         end else case (x)
             X_IDLE: begin
@@ -331,19 +348,18 @@ module mu50_board #(
                 xd <= ext_word ? ram_q : {8'h0, ext_addr[0] ? ram_q[7:0] : ram_q[15:8]};
                 x <= X_ACK;
             end
-            X_SWP_T: if (sb_ready && !gen_busy && !cmd_valid) x <= X_SWP;
-            X_SWP: begin
-                // a word is two byte commands, the even address first
-                cmd_valid <= 1'b1;
-                cmd_kind <= ext_we ? CMD_WRITE : CMD_READ;
-                cmd_n <= sb_k + 32'd1;
+            X_SWP_T: if (sb_ready) x <= X_SWP;
+            // a word is two byte commands, the even address first; a write is queued (it
+            // waits only for room), a read waits for the queue to empty and then for its answer
+            X_SWP: if (x_push) begin
                 if (sb_k + 32'd1 > sb_sent) sb_sent <= sb_k + 32'd1;
-                cmd_reg <= ext_word ? {ext_addr[10:1], second} : ext_addr[10:0];
-                cmd_data <= ext_word ? (second ? ext_wdata[7:0] : ext_wdata[15:8]) : ext_wdata[7:0];
-                x <= X_SWP_W;
+                if (ext_we) begin
+                    if (ext_word && !second) second <= 1'b1;
+                    else begin xd <= 16'h0; x <= X_ACK; end
+                end else
+                    x <= X_SWP_W;
             end
             X_SWP_W: if (cmd_ready) begin
-                cmd_valid <= 1'b0;
                 if (ext_word && !second) begin
                     xd[15:8] <= rd_data;
                     second <= 1'b1;

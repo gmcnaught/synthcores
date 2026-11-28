@@ -11,7 +11,8 @@
 // 2 SWP00 wave ROM, 3 the program ROM cache.
 //   - Program ROM: 32 KB direct-mapped cache, 32-byte lines (4 DDR3 words, one burst), for the
 //     CPU's 16-bit reads (rom_req held until rom_ack).
-//   - Wave ROM: 4 bytes from byte address wv_addr (one or two DDR3 words), little endian. A read
+//   - Wave ROM: 4 bytes from byte address wv_addr, little endian, through a line cache (a
+//     32-byte line for each SWP00 channel); a read across lines is one or two DDR3 words. A read
 //     that runs past the end of the 4 MB returns the character ROM's bytes for the part past the
 //     end where the SWP00 would wrap to the start (it never reads there: sample data ends well
 //     before).
@@ -41,6 +42,7 @@ module mu50_mem #(
 
     input  logic          wv_req,
     input  logic [21:0]   wv_addr,
+    input  logic [4:0]    wv_line,         // the SWP00 channel reading (its cache line)
     output logic          wv_ack,
     output logic [31:0]   wv_data,
 
@@ -176,39 +178,86 @@ module mu50_mem #(
     end
 
     // ---------------------------------------------------------------- 2: wave ROM
-    logic       wv_busy, wv_two, wv_first;
-    logic [2:0] wv_off;
+    // A line cache: one 32-byte line (4 DDR3 words, one burst) for each SWP00 channel
+    // (wv_line), so a channel's next reads, nearly always in the same line, take 4 clocks.
+    // A read whose 4 bytes cross a line goes to DDR3 directly (one or two words, as when
+    // uncached). A new pack makes every line invalid.
+    logic [63:0] wl_mem [128];        // {line, word}
+    logic [17:0] wl_tag [32];         // {valid, wave address bits 21:5}
+    logic [6:0]  wl_ra, wl_wa;
+    logic [63:0] wl_q, wl_q0, wl_wd;
+    logic        wl_we;
+    always_ff @(posedge clk) begin
+        if (wl_we) wl_mem[wl_wa] <= wl_wd;
+        wl_q <= wl_mem[wl_ra];
+    end
+    typedef enum logic [2:0] { W_IDLE, W_H1, W_H2, W_H3, W_MISS, W_FILL, W_DIRECT, W_DWAIT } w_t;
+    w_t          wq;
+    logic        wv_two, wv_first;
+    logic [2:0]  wv_off;
+    logic [1:0]  wf_n;
     logic [63:0] wv_w0;
     wire  [25:0] wv_byte = 26'h80000 + 26'(wv_addr);
-    assign c_req_valid[2] = wv_req && !wv_busy && !wv_ack;
+    wire  [22:0] wl_word = 23'h10000 + {4'h0, wv_addr[21:5], 2'b0};   // the line's first word
+    wire         wl_hit = wl_tag[wv_line] == {1'b1, wv_addr[21:5]};
+    assign c_req_valid[2] = wq == W_MISS || wq == W_DIRECT;
     assign c_req_we[2] = 1'b0;
-    assign c_req_addr[2] = W0 + 29'(wv_byte[25:3]);
+    assign c_req_addr[2] = W0 + 29'(wq == W_MISS ? wl_word : wv_byte[25:3]);
     assign c_req_wdata[2] = '0;
     assign c_req_be[2] = 8'hff;
-    assign c_req_len[2] = wv_byte[2:0] > 3'd4 ? 8'd2 : 8'd1;
+    assign c_req_len[2] = wq == W_MISS ? 8'd4 : wv_byte[2:0] > 3'd4 ? 8'd2 : 8'd1;
     assign c_req_tag[2] = '0;
     always_ff @(posedge clk) begin
         wv_ack <= 1'b0;
-        if (rst) wv_busy <= 1'b0;
-        else if (c_req_valid[2] && c_req_ready[2]) begin
-            wv_busy <= 1'b1;
-            wv_two <= wv_byte[2:0] > 3'd4;
-            wv_first <= 1'b1;
-            wv_off <= wv_byte[2:0];
-        end else if (wv_busy && c_rsp_valid[2]) begin
-            if (wv_two && wv_first) begin
-                wv_w0 <= c_rsp_data;
-                wv_first <= 1'b0;
-            end else begin
-                logic [127:0] both;
-                both = wv_two ? {c_rsp_data, wv_w0} : {64'h0, c_rsp_data};
-                wv_data <= 32'(both >> (8 * wv_off));
-                wv_ack <= 1'b1;
-                wv_busy <= 1'b0;
+        wl_we <= 1'b0;
+        if (rst || (ld_wr && ld_addr == 23'd0)) begin
+            wq <= W_IDLE;
+            for (int i = 0; i < 32; i++) wl_tag[i] <= 18'h0;
+        end else case (wq)
+            W_IDLE: if (wv_req && !wv_ack) begin
+                if (wv_addr[4:0] > 5'd28) wq <= W_DIRECT;
+                else if (wl_hit) begin
+                    wl_ra <= {wv_line, wv_addr[4:3]};
+                    wq <= W_H1;
+                end else wq <= W_MISS;
             end
-        end
+            W_H1: begin wl_ra <= {wv_line, wv_addr[4:3] + 2'd1}; wq <= W_H2; end
+            W_H2: begin wl_q0 <= wl_q; wq <= W_H3; end
+            W_H3: begin
+                wv_data <= 32'({wl_q, wl_q0} >> (8 * wv_addr[2:0]));
+                wv_ack <= 1'b1;
+                wq <= W_IDLE;
+            end
+            W_MISS: if (c_req_ready[2]) begin wf_n <= 2'd0; wq <= W_FILL; end
+            W_FILL: if (c_rsp_valid[2]) begin
+                wl_we <= 1'b1; wl_wa <= {wv_line, wf_n}; wl_wd <= c_rsp_data;
+                wf_n <= wf_n + 2'd1;
+                if (wf_n == 2'd3) begin
+                    wl_tag[wv_line] <= {1'b1, wv_addr[21:5]};
+                    wq <= W_IDLE;                 // look again: a hit
+                end
+            end
+            W_DIRECT: if (c_req_ready[2]) begin
+                wv_two <= wv_byte[2:0] > 3'd4;
+                wv_first <= 1'b1;
+                wv_off <= wv_byte[2:0];
+                wq <= W_DWAIT;
+            end
+            W_DWAIT: if (c_rsp_valid[2]) begin
+                if (wv_two && wv_first) begin
+                    wv_w0 <= c_rsp_data;
+                    wv_first <= 1'b0;
+                end else begin : direct
+                    logic [127:0] both;
+                    both = wv_two ? {c_rsp_data, wv_w0} : {64'h0, c_rsp_data};
+                    wv_data <= 32'(both >> (8 * wv_off));
+                    wv_ack <= 1'b1;
+                    wq <= W_IDLE;
+                end
+            end
+            default: wq <= W_IDLE;
+        endcase
     end
-
     // ---------------------------------------------------------------- 3: program ROM cache
     // 1024 lines of 4 words; tag = rom address bits 18:15
     logic [63:0] cdata [4096];

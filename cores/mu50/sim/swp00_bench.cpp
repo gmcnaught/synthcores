@@ -250,7 +250,8 @@ int main(int argc, char **argv) {
         if (vchk) fail_mix = true; else fail = true;
         if (!quiet) fprintf(stderr, "%s\n", what);
     };
-    while (!fail && (ci < cmds.size()) && clk < total * 20000ull + 2000000ull) {
+    // after the last command, until its samples are out (CMD_GEN does not wait for the MEG)
+    while (!fail && (ci < cmds.size() || nsmp < total) && clk < total * 20000ull + 2000000ull) {
         if (fail_mix && h->smp_valid) fail = true;
         h->clk = 0;
         h->eval();
@@ -277,7 +278,7 @@ int main(int argc, char **argv) {
         h->clk = 1;
         h->eval();
         clk++;
-        if (h->cmd_ready) {
+        if (h->cmd_ready && ci < cmds.size()) {
             if (cmds[ci].kind == 2) {
                 uint8_t want = ref_reads[nread++];
                 if (h->rd_data != want && bad_reads++ < 10)

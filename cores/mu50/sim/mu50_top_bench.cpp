@@ -70,7 +70,8 @@ int main(int argc, char **argv) {
     }
 
     const uint32_t W0 = 0x30000000 >> 3;
-    std::vector<uint64_t> ddr(0x70000, 0xdeadbeefcafef00dULL);   // garbage until written
+    // garbage until written; mu50_mem's layout ends at 0x620000 (the delay lines)
+    std::vector<uint64_t> ddr(0x620000 / 8, 0xdeadbeefcafef00dULL);
     struct Rd { uint64_t due; uint32_t addr; int n; };
     std::deque<Rd> rq;
     int wr_left = 0;
@@ -140,6 +141,13 @@ int main(int argc, char **argv) {
     std::vector<uint8_t> rdr;
     int mrx = 0;
     int o_bit = -1; uint64_t o_next = 0; uint8_t o_byte = 0; int o_prev = 1;
+    uint64_t wv_n = 0, wv_bad = 0;
+    // --pace: every half second of samples, the underruns, the deepest lag behind real time
+    // (states), the clocks spent waiting for real time, and where the bus clocks went
+    uint64_t w_clk0 = 0, w_wait = 0, w_b[8] = {0}, w_x[16] = {0}, w_st[64] = {0}, w_meg = 0, w_wv = 0, w_dm = 0;
+    uint64_t w_smp0 = 0;
+    int64_t w_lag = 0;
+    int w_und0 = 0;
     while (samples < want) {
         if (u_bit < 0 && clk >= u_next && !mbytes.empty() && r->mu50_top__DOT__vtime >= mbytes.front().t) {
             u_frame = (1 << 9) | (mbytes.front().b << 1);   // start 0, data, stop 1
@@ -163,7 +171,58 @@ int main(int argc, char **argv) {
             if (r->mu50_top__DOT__board__DOT__bl_kind == 2 && r->mu50_top__DOT__board__DOT__bl_addr == 0xffffbd)
                 rdr.push_back(r->mu50_top__DOT__board__DOT__bl_data & 0xff);
         }
-        if (r->mu50_top__DOT__smp_valid) samples++;
+        // the wave cache must be transparent: every answer equals the pack's bytes
+        if (r->mu50_top__DOT__wv_ack) {
+            uint32_t a = r->mu50_top__DOT__wv_addr, want = 0;
+            for (int i = 0; i < 4; i++) {
+                uint32_t o = 0x80000 + a + i;
+                want |= (uint32_t)(o < pack.size() ? pack[o] : 0) << (8 * i);
+            }
+            wv_n++;
+            if (r->mu50_top__DOT__wv_data != want && wv_bad++ < 5)
+                fprintf(stderr, "wave read %06X: %08X, pack %08X\n", a, r->mu50_top__DOT__wv_data, want);
+        }
+        if (r->mu50_top__DOT__smp_valid) {
+            samples++;
+            if (pace && samples % 22050 == 0) {
+                double t = (double)(clk - w_clk0);
+                printf("%5.1f s: underruns +%d, lag %lld states, waiting %4.1f%%, rom %4.1f%%, "
+                       "x_idle %4.1f%%, pre %4.1f%%, ack %4.1f%%, idle %4.1f%%\n",
+                       samples / 44100.0, (int)c->underruns - w_und0, (long long)w_lag,
+                       100.0 * w_wait / t, 100.0 * w_x[1] / t, 100.0 * w_x[0] / t,
+                       100.0 * w_b[1] / t, 100.0 * w_b[6] / t, 100.0 * w_b[0] / t);
+                {   // SWP00 engine (swp00.sv st_t order): idle, commands, voice, wave fetch, DPCM
+                    uint64_t idle = w_st[1], cmd = 0, voice = 0, fetch = 0, dpcm = 0;
+                    for (int k = 2; k <= 9; k++) cmd += w_st[k];
+                    for (int k = 10; k <= 30; k++) voice += w_st[k];
+                    fetch = w_st[14] + w_st[15] + w_st[16];
+                    dpcm = w_st[17] + w_st[18] + w_st[19];
+                    double n = (double)(samples - w_smp0);
+                    printf("        swp00 clocks a sample: idle %.0f, commands %.0f, voices %.0f (wave wait %.0f, dpcm %.0f); "
+                           "meg busy %.0f; wave reads %.1f, delay accesses %.1f a sample; access x: ram %.1f%% ram2 %.1f%% swp_t %.1f%% swp %.1f%% swp_w %.1f%% ack %.1f%%; events %.1f%%\n",
+                           idle / n, cmd / n, voice / n, fetch / n, dpcm / n, w_meg / n, w_wv / n, w_dm / n,
+                           100.0 * w_x[2] / t, 100.0 * w_x[3] / t, 100.0 * w_x[4] / t, 100.0 * w_x[5] / t,
+                           100.0 * w_x[6] / t, 100.0 * w_x[7] / t, 100.0 * (w_b[3] + w_b[5]) / t);
+                }
+                fflush(stdout);
+                w_clk0 = clk; w_wait = 0; w_lag = 0; w_und0 = c->underruns; w_smp0 = samples;
+                memset(w_b, 0, sizeof w_b); memset(w_x, 0, sizeof w_x); memset(w_st, 0, sizeof w_st);
+                w_meg = w_wv = w_dm = 0;
+            }
+        }
+        if (pace && run_start) {
+            const uint64_t m48 = (1ULL << 48) - 1;
+            int64_t rt = (int64_t)(r->mu50_top__DOT__rt & m48), vt48 = (int64_t)(r->mu50_top__DOT__vtime & m48);
+            if (rt - vt48 > w_lag) w_lag = rt - vt48;
+            if (r->mu50_top__DOT__pre_req && vt48 > rt + 2000) w_wait++;   // AHEAD in mu50_top
+            int bb = r->mu50_top__DOT__board__DOT__cpu__DOT__b;
+            w_b[bb & 7]++;
+            if (bb == 2) w_x[r->mu50_top__DOT__board__DOT__x & 15]++;
+            w_st[r->mu50_top__DOT__board__DOT__snd__DOT__st & 63]++;
+            w_meg += r->mu50_top__DOT__board__DOT__snd__DOT__meg_busy;
+            w_wv += r->mu50_top__DOT__board__DOT__wv_ack;
+            w_dm += r->mu50_top__DOT__board__DOT__dm_ack;
+        }
         if (r->mu50_top__DOT__mb_valid) mrx++;
         if (r->mu50_top__DOT__sci_txd != sci_prev) { sci_edges++; sci_prev = r->mu50_top__DOT__sci_txd; }
         {
@@ -208,6 +267,7 @@ int main(int argc, char **argv) {
     printf("TDR1 writes %d, SCI1 tx edges %d, UART bytes in %d\nRDR1 reads (%zu):", tdr_n, sci_edges, mrx, rdr.size());
     for (uint8_t b : rdr) printf(" %02X", b);
     printf("\n");
+    printf("wave reads %llu, %llu not equal to the pack\n", (unsigned long long)wv_n, (unsigned long long)wv_bad);
     printf("MIDI out (%zu bytes):", mout.size());
     for (uint8_t b : mout) printf(" %02X", b);
     printf("\n");
