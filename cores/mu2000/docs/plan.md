@@ -148,6 +148,7 @@ Y1 and Y3 run in parallel, as U1 and U3 did for the MU50: they share nothing but
 | # | Result |
 |---|---|
 | Y0 | Done for the CPU and the firmware log; the corpus is Y4 work. `ref/build.sh` clones S-MU2000 at the pin into `out/ref`, applies `ref/patches/0001-y0-trace-and-log.patch` and builds `y0trace` and `render` (`make y0`; 13 s). The patch adds a retire hook to the interpreter (`sh2.cpp`), a write watch to the CPU bus (`membus.h`), the test-ROM tracer `src/y0trace.cpp` and the firmware log (`MU2000_Y0_LOG`: every SWP30 register access as chip, read/write, register, value, sample index, CPU cycle; every sample's master and slave outputs and the 14 + 8 MELI/MELO values). **Test-ROM mode** runs an image as the program ROM of the full MU2000 board (memory map, peripherals idle) with the interpreter: one `I` line per retired instruction (PC, opcode, R0–R15, SR, GBR, VBR, PR, MACH, MACL, cycle) and one `W` line per write (cycle, size, address, data), the writes before the instruction that made them. `tools/sh2_randprog.py` (seeded) emits every instruction form of the reference's decoder once in shuffled order plus N at random; coverage, by the reference's own decoder tables parsed from `sh.cpp`: **141 of 142 handlers retired** in every program; SLEEP left out (needs an interrupt). Seeds 1–4 (`--extra 100`, 7.3 KB images, `tests/y0/*.hex`): 680–704 instructions and 46–52 writes each to the stop PC, no backward jump except the TRAPA round trips; two runs byte-identical; hashes in `tests/y0/expected.txt`. **Firmware** (ROMs from 2026-11-28): S-MU2000's `piano` case (`--boot 8`, 5 s) gives its committed PCM SHA-1 `13827a14…` with the log on and off; two logged runs identical (44.9 MB, SHA-256 in `expected.txt`). Boot to MIDI reception: 7.959 s (`render` without `--boot`). SWP30 accesses: 212,656 over 573,300 samples (0.37 a sample; 0.044 during the 8 s boot, 0.89 after, most of them slave writes: master 12,471 W / 7,158 R, slave 192,003 W / 1,024 R); at most 100 in one sample (boot, sample 234,359). `tests/y0_check.sh` (local) checks all of this; `tests/ci.sh` checks the generator still gives the committed images. The other 62 of S-MU2000's `tests/*.json` hashes are not rerun here |
+| Y1 | Done for the instruction set and for timing with zero wait states; wait states (BSC) and interrupts are the next slice. **Bench** (`sim/sh2_bench.sv`, `sim/sh2_bench.cpp`, `sim/build_sh2_bench.sh`): srg320's `SH_core` (`VER` = 1) and `SH7604_MULT` wired as `SH7604.sv` does, memory in C++ (zero wait states), CE on every other clock as the Saturn drives `CE_R` (the register file writes its second port in the clock after a CE edge; CE on every clock loses a write: a post-increment followed by a load to the same register). Program order is rebuilt from sequence tags advanced on the core's own stage conditions (hierarchical references): registers from the WB writes, SR/GBR/VBR from EX, MACH/MACL from the multiplier, writes from MA. After reset the bench zeroes R0-R15, PR, MACH and MACL as the reference has them (undefined on the chip). **Semantics** (`tools/y1_compare.py`): seeds 1-4 and 2,300 random seeds (5-2304, `--extra 300 --div1-distinct`): 2,853,765 instructions and 212,161 writes, **0 differences**. Before `--div1-distinct`, 52 of 300 seeds differed, all at `DIV1 Rn,Rn`. Differences by class: srg320 bugs **0**; reference quirks **1** (below); bench errors **4** (no falling edge on the asynchronous reset, so the multiplier started busy; MACH/MACL changes tied to a later multiply whose first operand the multiplier accepts while busy; CE on every clock; the register file's simulation start values). **Timing** (`ref/sh2_pipe_model.h` in `y0trace --pipe`, and `tools/sh2_pipe_run.cpp` on a saved trace): retire cycle of every instruction and cycle of every write identical to the HDL on all 2,304 seeds and the slot test. `tests/y1_check.sh` (local, 58 s: 200 random seeds, semantics and cycles) PASS; `tests/ci.sh` runs the HDL on the committed images and the slot test against the reference's `--pipe` hashes (`tests/y1/expected.txt`). **Firmware** (`MU2000_Y1_STATS`, S-MU2000's `piano`, `dense` and `effects` cases, 8 s each from power-on: 341-348 M instructions and 12.3 M taken delay slots per run): `DIV1 Rn,Rn` never runs; one PC-relative instruction in a delay slot runs, `MOV.L @(0x60,PC),R2` (D218) at 000404 in the slot of the RTS at 000402, twice during boot |
 
 ### Y1 comparison points in `SH_core` [OBS, `modules/srg320-sh/core`]
 
@@ -174,6 +175,46 @@ Y1 and Y3 run in parallel, as U1 and U3 did for the MU50: they share nothing but
 - MAME's delay-slot rule: the interpreter sets PC to the branch target before it runs the slot
   instruction, so a PC-relative instruction in a slot would use the target address.
   `sh2_randprog.py` keeps PC-relative instructions, branches, TRAPA, RTE and SLEEP out of slots.
+
+### Y1 findings
+
+- **`DIV1 Rn,Rn` (Rm = Rn):** the reference (MAME's `sh.cpp`) follows the manual's C description
+  literally: it shifts R[n], then adds or subtracts R[m], which is the shifted value. srg320 reads
+  both operands before the shift, as a one-cycle datapath does. Which one the chip does is not
+  known; the firmware never executes it (above). `sh2_randprog.py --div1-distinct` keeps it out
+  of the Y1 gate; the plan keeps the difference.
+- **PC-relative instructions in a delay slot:** the SH-1/SH-2 programming manual's note (as quoted
+  in the j-core list, 2016-07) gives "the starting address of the branch destination + 2" as the
+  PC. MAME sets PC to the target before it runs the slot instruction, which gives the same; and
+  srg320 gives the same for MOVA, MOV.W and MOV.L @(disp,PC) in the slots of BRA, BSR, BT/S, JMP,
+  BRAF and RTS (`tools/sh2_slotpc.py`, identical traces). All three agree; the firmware runs one
+  such instruction (000404, above).
+- **Undefined encodings:** MAME's decoder ignores some bits of the `0000` and `4000` groups (for
+  example 0108 runs as CLRT); srg320's decodes them as illegal instructions. The generator emits
+  only the defined encodings.
+- **Pipeline timing rules** (what the model ports, by class; one issue state per cycle):
+    - Issue states: 1, except BT/BF and BT/S/BF/S taken 2 (not taken 1); BRA, BSR, JMP, JSR,
+      RTS, BRAF, BSRF 2; MUL.L, DMULS.L, DMULU.L 2; MAC.L, MAC.W 2; STC SR/GBR/VBR,@-Rn 2;
+      LDC @Rm+,SR/GBR/VBR 3; AND/OR/XOR/TST.B #imm,@(R0,GBR) 3; RTE 4; TAS.B 4; TRAPA 7.
+    - IF/MA contention: one bus, so an instruction with a data access in EX while the next
+      32-bit instruction word is due (the instruction in ID at a word boundary) splits for one
+      cycle (`INST_SPLIT`), unless the decoder marks the next instruction issue-disabled (`IID`).
+    - Load-use: a load to Rn (including STS MACx, which reads the multiplier at MA) followed by an
+      instruction that reads Rn (or R0 implicitly) splits for one cycle.
+    - Multiplier: after MUL.L, DMULS.L, DMULU.L and MAC.L 4 cycles, MULS.W and MULU.W 1, MAC.W 2,
+      a multiplier access that needs the result (STS, LDS, CLRMAC, the second operand of the next
+      multiply) holds the whole pipeline (`BUS_WAIT`); a first operand is accepted while busy.
+    - A taken branch refetches from its target; a taken branch without a delay slot (BT, BF,
+      TRAPA) turns the instruction after it into a NOP.
+- **For upstream (srg320):** nothing so far. The CE requirement (CE low at least every other
+  clock, for the register file's second write port) is how the Saturn drives the core, not a bug;
+  the MU2000 core must do the same, so the SH7043 at 28 MHz needs a 56 MHz clock with CE at half
+  rate.
+- **Still open:** wait states (the SH7043's BSC: CS0/CS1 2 waits, CS2 3, CS3 2 plus idle states,
+  as MAME's comments say the firmware programs) in the bench and the model; interrupts and the
+  exception sequences in the model; and running the reference's `total_cycles` (and so its
+  peripherals and the SWP30 sample boundary) from the model instead of `sh.cpp`'s counts, which
+  changes S-MU2000's own hashes (Y2/Y4).
 
 ## Open questions
 
