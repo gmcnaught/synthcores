@@ -241,12 +241,10 @@ void sh2_device::cosim_run()
 		const u64 now = total_cycles();
 		// interrupt request from S-MU2000's INTC, compared with the core's mask
 		const int lvl = m_sh2_state->internal_irq_level;
+		// the bus outputs and the mask come from the core's registers: valid since the last clock
 		t.int_lvl = lvl > 0 ? lvl : 0;
 		t.int_vec = u8(m_internal_irq_vector);
-		t.mem_wait = 0;
-		t.eval();
 		t.int_req = lvl > 0 && unsigned(lvl) > t.int_mask;
-		t.eval();
 		bool wait = false;
 		if (t.bus_req) {
 			const u32 a = t.bus_a;
