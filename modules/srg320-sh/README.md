@@ -10,10 +10,10 @@ peripherals where the SH7043's registers match (`cores/mu2000/docs/plan.md`).
 | `core/` | `SH_core` (five-stage pipeline; parameter `VER` 0 = SH-1, 1 = SH-2), decode tables (`SH_pkg.sv`), register file, memory helpers |
 | `SH7034/` | SH7034 (SH-1) peripherals: BSC, DMAC, INTC, ITU, PFC, SCI, UBC, WDT, multiplier, on-chip RAM/ROM |
 | `SH7604/` | SH7604 (SH-2) peripherals: BSC, cache, DIVU, DMAC, FRT, INTC, SCI, UBC, WDT, multiplier |
-| `SH opcodes.xlsx` | srg320's opcode table |
 
 - **Source:** `MiSTer-devel/Saturn_MiSTer` at `964714a0655ca10321c735da2dfb7d828d9966e0`
-  (2026-11-04), directory `rtl/SH`, copied unchanged. `core/` is identical to
+  (2026-11-04), directory `rtl/SH`, copied unchanged except `SH opcodes.xlsx` (srg320's opcode
+  table; binary files fail the no-ROM hygiene check, so it stays upstream). `core/` is identical to
   `MiSTer-devel/Arcade-PsikyoSH2_MiSTer`'s; `S32X_MiSTer` and `srg320/SH` have older versions.
 - **Author:** srg320 (https://github.com/srg320).
 - **Licence:** GPL-2.0-or-later (`LICENSE`), as the Saturn core. The source repositories carry no
