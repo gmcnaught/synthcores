@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -236,7 +237,9 @@ int main(int argc, char **argv) {
     std::vector<uint32_t> dmem(0x48000, 0);
     Verilated::commandArgs(argc, argv);
     auto *h = new Vswp00;
-    h->rst = 1; h->cmd_valid = 0; h->wv_ack = 0; h->dm_ack = 0;
+    h->rst = 1; h->cmd_valid = 0; h->wv_ack = 0; h->dm_ack = 0; h->pf_ready = 1; h->pf_rsp = 0;
+    // prefetch reads: taken every clock, read when taken, answered dlat clocks later in order
+    std::deque<std::pair<uint64_t, uint32_t>> pfq;
     for (int i = 0; i < 4; i++) { h->clk = 0; h->eval(); h->clk = 1; h->eval(); }
     h->rst = 0;
     size_t ci = 0, nread = 0, bad_reads = 0;
@@ -274,6 +277,11 @@ int main(int argc, char **argv) {
             if (h->dm_we) dmem[a] = h->dm_wdata; else h->dm_rdata = dmem[a];
             h->dm_ack = 1; dcount = -1;
         } else if (dcount < 0 && h->dm_req) dcount = dlat;
+        h->pf_rsp = 0;
+        if (!pfq.empty() && pfq.front().first <= clk) {
+            h->pf_rdata = pfq.front().second; h->pf_rsp = 1; pfq.pop_front();
+        }
+        if (h->pf_req) pfq.push_back({clk + (uint64_t)dlat, dmem[h->pf_addr]});
         h->eval();
         h->clk = 1;
         h->eval();

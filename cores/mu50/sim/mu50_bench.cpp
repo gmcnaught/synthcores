@@ -81,6 +81,9 @@ int main(int argc, char **argv) {
     std::vector<uint8_t> tdr, line;
     int l_prev = 1, l_k = -1; uint64_t l_t = 0; uint8_t l_byte = 0;
     int rx_busy = 0, wv_pend = 0, dm_pend = 0;
+    // prefetch reads (pf): taken every clock, read when taken, answered the next clock
+    std::deque<uint32_t> pfq;
+    c->pf_ready = 1;
     uint32_t wv_q = 0, dm_q = 0;
     while (samples < want) {
         c->clk = 0;
@@ -107,6 +110,12 @@ int main(int argc, char **argv) {
             if (c->dm_we) dmem[a] = c->dm_wdata;
             dm_q = dmem[a];
             dm_pend = 1;
+        }
+        c->pf_rsp = 0;
+        if (!pfq.empty()) { c->pf_rdata = pfq.front(); c->pf_rsp = 1; pfq.pop_front(); }
+        if (c->pf_req) {
+            if (c->pf_addr >= dmem.size()) { fprintf(stderr, "delay address %05X\n", c->pf_addr); return 1; }
+            pfq.push_back(dmem[c->pf_addr]);
         }
         c->inj_pending = !rx.empty();
         if (!rx.empty()) { c->inj_pos = rx.front().pos; c->inj_time = rx.front().now; }

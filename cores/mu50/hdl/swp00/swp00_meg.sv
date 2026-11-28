@@ -12,8 +12,15 @@
 //      (c2_addr) prepared
 //   E2 execute (multiplier from registers), write back
 // An op in E1 that reads the register the op in E2 writes waits one clock. Ops with two
-// products or delay line accesses (FMIX, ALFO, RD, WR, RLFO, RLFO2) take extra clocks in E2,
-// and the ops behind them wait.
+// products or delay line accesses (FMIX, ALFO, WR, RLFO, RLFO2) take extra clocks in E2, and
+// the ops behind them wait.
+// Plain delay line reads (RD) are fetched ahead: their addresses are buffer_offset plus an
+// offset register, fixed for the pass, so at the start of a pass every RD of the variant
+// (PF_LIST) is sent to memory on the pf port, one a clock, and the RD op takes its value from
+// the prefetch store (waiting only if it has not come back yet). A WR in the pass to an address
+// a later RD reads puts its value in that RD's entry, so the RD sees it as it would in program
+// order (the prefetch went to memory before the write). The other delay accesses (WR, RLFO,
+// RLFO2) go through the dm port in program order, one at a time.
 //
 // Op word: op[63:59] d[58:51] a[50:43] b[42:35] c[34:27] c2[26:19] c3[18:11] x[10:0].
 // Registers: 256 x 32; register 0 is zero.
@@ -39,7 +46,18 @@ module swp00_meg (
     output logic [18:0] dm_addr,
     output logic [31:0] dm_wdata,
     input  logic        dm_ack,
-    input  logic [31:0] dm_rdata
+    input  logic [31:0] dm_rdata,
+    // prefetch reads: a request is taken in a clock with pf_req and pf_ready; the answers come
+    // back in request order (pf_rsp, pf_rdata), the dm port's writes taken before them seen
+    output logic        pf_req,
+    output logic [18:0] pf_addr,
+    input  logic        pf_ready,
+    input  logic        pf_rsp,
+    input  logic [31:0] pf_rdata,
+    // the offset registers' writes (mram C0-FF), mirrored here for the prefetch addresses
+    input  logic        o_we,
+    input  logic [5:0]  o_addr,
+    input  logic [15:0] o_data
 );
     `include "swp00_meg_prog.svh"
 
@@ -173,6 +191,12 @@ module swp00_meg (
         hazard = v1 && v2 && e2_writes && d2 != 8'h0 && (a1 == d2 || b1 == d2);
     end
 
+    // ---------------------------------------------------------------- prefetch store
+    logic [18:0]       pfa [PF_MAX];     // the addresses, computed in RD order
+    logic [31:0]       pfd [PF_MAX];     // the values
+    logic [PF_MAX-1:0] pf_ok, pf_fwd;    // value here; value from a WR (the answer is dropped)
+    logic [5:0]        rd_k;             // the next RD of the pass (PF_MAX < 64)
+
     // ---------------------------------------------------------------- E2
     logic [31:0] A, B, Cr, C2r, t0, t1, v0, t_pos, fm2;
     logic [15:0] C, C2;
@@ -227,8 +251,8 @@ module swp00_meg (
                          else if ($signed(al_bamp) >= 32'sh200) al_bamp = 32'h200;
                          res = al_bamp; res_we = 1'b1;
                      end
-            // delay line read / write: es 0 issues, done when the memory answers
-            OP_RD: begin e_done = es != 3'd0 && dm_ack; res = dm_rdata; res_we = 1'b1; end
+            // delay line read: from the prefetch store; write: es 0 issues, done when taken
+            OP_RD: begin e_done = pf_ok[rd_k]; res = pfd[rd_k]; res_we = 1'b1; end
             OP_WR: e_done = es != 3'd0 && dm_ack;
             // rlfo/rlfo2: es 0: offset, first read     es 2: second read
             //             es 3: val1 * frac            es 4: + val0 * (one - frac)
@@ -264,8 +288,8 @@ module swp00_meg (
                         acc <= mp[63:0];
                         es <= 3'd1;
                     end
-                    OP_RD, OP_WR: if (es == 3'd0) begin
-                        dm_req <= 1'b1; dm_we <= op2 == OP_WR; dm_wdata <= A;
+                    OP_WR: if (es == 3'd0) begin
+                        dm_req <= 1'b1; dm_we <= 1'b1; dm_wdata <= A;
                         dm_addr <= dl_addr(c2f[1:0], t_pos);
                         es <= 3'd1;
                     end
@@ -297,7 +321,7 @@ module swp00_meg (
             end
             if (v2 && e_done) begin
                 es <= 3'd0;
-                if (op2 == OP_RD || op2 == OP_WR) dm_req <= 1'b0;
+                if (op2 == OP_WR) dm_req <= 1'b0;
                 if (op2 == OP_OUT) begin
                     if (i2[27]) out_r <= A; else out_l <= A;
                 end
@@ -340,6 +364,67 @@ module swp00_meg (
                 pc <= VAR_START[variant];
                 d_valid <= 1'b0; v1 <= 1'b0; v2 <= 1'b0;
             end
+        end
+    end
+
+    // ---------------------------------------------------------------- prefetch
+    // offsets: a copy of mram C0-FF, one read port
+    logic [15:0] offr [64];
+    logic [15:0] offr_q;
+    logic [7:0]  pf_base, pf_n;          // this pass's PF_LIST entries
+    logic [5:0]  pf_c, pf_a, pf_r;       // offsets read, addresses made, answers in
+    logic [1:0]  p1_buf;
+    logic        p1_v;
+    wire  [7:0]  pf_e = PF_LIST[8'(pf_base + {2'b0, pf_c})];
+    wire         p1_take = p1_v && (!pf_req || pf_ready);
+    wire         p0_go = run && {2'b0, pf_c} < pf_n && (!p1_v || p1_take);
+    always_ff @(posedge clk) begin
+        if (o_we) offr[o_addr] <= o_data;
+        if (p0_go) offr_q <= offr[pf_e[5:0]];
+    end
+    // the WR in E2 that is being taken this clock (its dm_ack): forward to the later RDs
+    wire         wr_fwd = v2 && op2 == OP_WR && es != 3'd0 && dm_ack;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            pf_req <= 1'b0; p1_v <= 1'b0;
+            pf_c <= 6'd0; pf_a <= 6'd0; pf_r <= 6'd0; rd_k <= 6'd0; pf_n <= 8'd0; pf_base <= 8'd0;
+            pf_ok <= '0; pf_fwd <= '0;
+        end else if (start && !run) begin
+            pf_base <= PF_START[variant]; pf_n <= PF_LEN[variant];
+            pf_c <= 6'd0; pf_a <= 6'd0; pf_r <= 6'd0; rd_k <= 6'd0;
+            pf_ok <= '0; pf_fwd <= '0;
+            p1_v <= 1'b0;
+        end else begin
+            // stage 0: the offset of the next entry
+            if (p0_go) begin
+                p1_buf <= pf_e[7:6];
+                pf_c <= pf_c + 6'd1;
+            end
+            if (p0_go) p1_v <= 1'b1;
+            else if (p1_take) p1_v <= 1'b0;
+            // stage 1: the address, to the request register and the store
+            if (pf_req && pf_ready) pf_req <= 1'b0;
+            if (p1_take) begin : mk
+                logic [18:0] ad;
+                ad = dl_addr(p1_buf, buffer_offset + {16'h0, offr_q});
+                pf_req <= 1'b1; pf_addr <= ad;
+                pfa[pf_a] <= ad;
+                pf_a <= pf_a + 6'd1;
+            end
+            // answers, in order
+            if (pf_rsp) begin
+                if (!pf_fwd[pf_r]) pfd[pf_r] <= pf_rdata;
+                pf_ok[pf_r] <= 1'b1;
+                pf_r <= pf_r + 6'd1;
+            end
+            // a WR to the address of a later RD whose address is made: its value
+            if (wr_fwd)
+                for (int j = 0; j < PF_MAX; j++)
+                    if (6'(j) >= rd_k && 6'(j) < pf_a && pfa[j] == dm_addr) begin
+                        pfd[j] <= dm_wdata; pf_ok[j] <= 1'b1; pf_fwd[j] <= 1'b1;
+                    end
+            // the RD in E2 done
+            if (v2 && op2 == OP_RD && pf_ok[rd_k]) rd_k <= rd_k + 6'd1;
         end
     end
 

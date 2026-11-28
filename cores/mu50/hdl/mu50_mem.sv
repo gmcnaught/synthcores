@@ -17,7 +17,8 @@
 //     end where the SWP00 would wrap to the start (it never reads there: sample data ends well
 //     before).
 //   - Delay lines: 32-bit words, half a DDR3 word each; writes are acknowledged when taken (a
-//     later read sees them: synthframe_mem_ddr3).
+//     later read sees them: synthframe_mem_ddr3). The MEG's prefetch reads (pf) share the
+//     client with its one-at-a-time port (dm), up to 24 reads in flight.
 module mu50_mem #(
     parameter logic [31:0] BASE = 32'h3000_0000
 ) (
@@ -52,6 +53,11 @@ module mu50_mem #(
     input  logic [31:0]   dm_wdata,
     output logic          dm_ack,
     output logic [31:0]   dm_rdata,
+    input  logic          pf_req,         // delay line prefetch reads, answered in order
+    input  logic [18:0]   pf_addr,
+    output logic          pf_ready,
+    output logic          pf_rsp,
+    output logic [31:0]   pf_rdata,
 
     input  logic          DDRAM_BUSY,
     output logic [7:0]    DDRAM_BURSTCNT,
@@ -152,28 +158,48 @@ module mu50_mem #(
     end
 
     // ---------------------------------------------------------------- 1: delay lines
-    logic dm_busy;
-    assign c_req_valid[1] = dm_req && !dm_busy && !dm_ack;
-    assign c_req_we[1] = dm_we;
-    assign c_req_addr[1] = W_DLY + 29'(dm_addr[18:1]);
+    // Two sources, taken in the order they are sent (the backend keeps it, so a read sees the
+    // writes taken before it): dm (writes and the MEG's LFO reads, one at a time; first when
+    // both wait) and pf (the MEG's prefetch reads, many in flight). A FIFO of the reads in
+    // flight says whose each answer is and which half of the word it wants.
+    logic       dm_busy;
+    wire        dm_go = dm_req && !dm_busy && !dm_ack;
+    logic [1:0] dq [32];              // {prefetch, half}
+    logic [4:0] dq_wp, dq_rp;
+    wire  [4:0] dq_n = dq_wp - dq_rp;
+    assign c_req_valid[1] = dm_go || (pf_req && dq_n < 5'd24);
+    assign c_req_we[1] = dm_go && dm_we;
+    assign c_req_addr[1] = W_DLY + 29'(dm_go ? dm_addr[18:1] : pf_addr[18:1]);
     assign c_req_wdata[1] = {dm_wdata, dm_wdata};
-    assign c_req_be[1] = dm_addr[0] ? 8'hf0 : 8'h0f;
+    assign c_req_be[1] = (dm_go ? dm_addr[0] : pf_addr[0]) ? 8'hf0 : 8'h0f;
     assign c_req_len[1] = 8'd1;
     assign c_req_tag[1] = '0;
-    logic dm_half;
+    assign pf_ready = !dm_go && dq_n < 5'd24 && c_req_ready[1];
     always_ff @(posedge clk) begin
         dm_ack <= 1'b0;
-        if (rst) dm_busy <= 1'b0;
-        else if (c_req_valid[1] && c_req_ready[1]) begin
-            if (dm_we) dm_ack <= 1'b1;
-            else begin
-                dm_busy <= 1'b1;
-                dm_half <= dm_addr[0];
-            end
-        end else if (dm_busy && c_rsp_valid[1]) begin
-            dm_rdata <= dm_half ? c_rsp_data[63:32] : c_rsp_data[31:0];
-            dm_ack <= 1'b1;
+        pf_rsp <= 1'b0;
+        if (rst) begin
             dm_busy <= 1'b0;
+            dq_wp <= 5'd0; dq_rp <= 5'd0;
+        end else begin
+            if (c_req_valid[1] && c_req_ready[1]) begin
+                if (dm_go && dm_we) dm_ack <= 1'b1;
+                else begin
+                    if (dm_go) dm_busy <= 1'b1;
+                    dq[dq_wp] <= {!dm_go, dm_go ? dm_addr[0] : pf_addr[0]};
+                    dq_wp <= dq_wp + 5'd1;
+                end
+            end
+            if (c_rsp_valid[1]) begin : rsp
+                logic [31:0] d;
+                d = dq[dq_rp][0] ? c_rsp_data[63:32] : c_rsp_data[31:0];
+                dq_rp <= dq_rp + 5'd1;
+                if (dq[dq_rp][1]) begin
+                    pf_rdata <= d; pf_rsp <= 1'b1;
+                end else begin
+                    dm_rdata <= d; dm_ack <= 1'b1; dm_busy <= 1'b0;
+                end
+            end
         end
     end
 

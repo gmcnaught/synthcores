@@ -1,0 +1,44 @@
+# MU50 effects test: the SWP00 MEG's four programs (variants, chosen by the firmware from the
+# effect types). XG System On, variation as a system effect with full send on channel 1, a
+# sustained chord, then a new variation type every 1.5 s (delay, echo, early reflections,
+# chorus, flanger, rotary speaker, distortion, auto wah), with reverb and chorus types changed
+# too. Times in seconds.
+0.00  syx 43 10 4c 00 00 7e 00
+0.50  syx 43 10 4c 02 01 5a 01
+0.50  pc  1 0
+0.50  cc  1 91 100
+0.50  cc  1 93 100
+0.50  cc  1 94 127
+0.60  cc  1 64 127
+0.70  on  1 48 100
+0.70  on  1 55 100
+0.70  on  1 60 100
+0.70  on  1 64 100
+1.00  syx 43 10 4c 02 01 40 05 00
+1.50  on  1 67 90
+2.50  syx 43 10 4c 02 01 40 07 00
+3.00  on  1 72 90
+4.00  syx 43 10 4c 02 01 40 09 00
+4.00  syx 43 10 4c 02 01 00 02 00
+4.50  on  1 76 90
+5.50  syx 43 10 4c 02 01 40 41 00
+5.50  syx 43 10 4c 02 01 20 42 00
+6.00  on  1 79 90
+7.00  syx 43 10 4c 02 01 40 43 00
+7.50  on  1 84 90
+8.50  syx 43 10 4c 02 01 40 45 00
+9.00  on  1 72 100
+10.00 syx 43 10 4c 02 01 40 49 00
+10.50 on  1 60 100
+11.50 syx 43 10 4c 02 01 40 4e 00
+12.00 on  1 67 100
+13.00 cc  1 64 0
+13.00 off 1 48
+13.00 off 1 55
+13.00 off 1 60
+13.00 off 1 64
+13.00 off 1 67
+13.00 off 1 72
+13.00 off 1 76
+13.00 off 1 79
+13.00 off 1 84

@@ -51,7 +51,13 @@ module swp00
     output logic [18:0] dm_addr,
     output logic [31:0] dm_wdata,
     input  logic        dm_ack,
-    input  logic [31:0] dm_rdata
+    input  logic [31:0] dm_rdata,
+    // the MEG's delay line prefetch (swp00_meg.sv): reads, answered in request order
+    output logic        pf_req,
+    output logic [18:0] pf_addr,
+    input  logic        pf_ready,
+    input  logic        pf_rsp,
+    input  logic [31:0] pf_rdata
 );
     localparam logic [1:0] CMD_GEN = 2'd0, CMD_WRITE = 2'd1, CMD_READ = 2'd2;
 
@@ -100,7 +106,9 @@ module swp00
         .mix(mix_r),
         .c_addr(m_raddr_meg), .c_data(m_rd), .c2_addr(m_raddr2), .c2_data(m_rd2),
         .out_l(meg_out_l), .out_r(meg_out_r),
-        .dm_req, .dm_we, .dm_addr, .dm_wdata, .dm_ack, .dm_rdata
+        .dm_req, .dm_we, .dm_addr, .dm_wdata, .dm_ack, .dm_rdata,
+        .pf_req, .pf_addr, .pf_ready, .pf_rsp, .pf_rdata,
+        .o_we(m_we && m_waddr[7:6] == 2'b11), .o_addr(m_waddr[5:0]), .o_data(m_wd)
     );
 
     // ---------------------------------------------------------------- engine

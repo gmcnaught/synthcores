@@ -28,3 +28,7 @@ localparam logic [4:0] OP_RD = 5'd20;
 localparam logic [4:0] OP_WR = 5'd21;
 localparam logic [4:0] OP_RLFO = 5'd22;
 localparam logic [4:0] OP_RLFO2 = 5'd23;
+localparam int PF_MAX = 54;
+localparam logic [7:0] PF_START [4] = '{8'd0, 8'd29, 8'd58, 8'd112};
+localparam logic [7:0] PF_LEN [4] = '{8'd29, 8'd29, 8'd54, 8'd47};
+localparam logic [7:0] PF_LIST [159] = '{8'h0b, 8'h08, 8'h09, 8'h11, 8'h08, 8'h0d, 8'h13, 8'h0c, 8'h0c, 8'h1c, 8'h1c, 8'h1e, 8'h21, 8'h20, 8'h22, 8'h00, 8'h01, 8'h02, 8'h03, 8'h3f, 8'h12, 8'h12, 8'h04, 8'h05, 8'h06, 8'h07, 8'h3f, 8'h12, 8'h12, 8'h0b, 8'h08, 8'h09, 8'h11, 8'h08, 8'h0d, 8'h13, 8'h0c, 8'h0c, 8'h1c, 8'h1c, 8'h1e, 8'h21, 8'h20, 8'h22, 8'h00, 8'h01, 8'h02, 8'h03, 8'h3f, 8'h12, 8'h12, 8'h04, 8'h05, 8'h06, 8'h07, 8'h3f, 8'h12, 8'h12, 8'ha4, 8'ha4, 8'ha8, 8'ha5, 8'ha8, 8'ha5, 8'ha6, 8'ha7, 8'haf, 8'hb0, 8'hb1, 8'hb2, 8'hb5, 8'hb6, 8'hb7, 8'hb8, 8'hb9, 8'hba, 8'hbb, 8'h3c, 8'ha9, 8'ha9, 8'h33, 8'hab, 8'ha9, 8'h0b, 8'h08, 8'h09, 8'h11, 8'h08, 8'h0d, 8'h13, 8'h0c, 8'h0c, 8'h1c, 8'h1c, 8'h1e, 8'h21, 8'h20, 8'h22, 8'h00, 8'h01, 8'h02, 8'h03, 8'h3f, 8'h12, 8'h12, 8'h04, 8'h05, 8'h06, 8'h07, 8'h3f, 8'h12, 8'h12, 8'ha4, 8'ha5, 8'ha6, 8'hb4, 8'hb5, 8'hb9, 8'hbb, 8'haa, 8'hab, 8'hac, 8'had, 8'hae, 8'hb7, 8'haf, 8'hb0, 8'hb1, 8'hb2, 8'hb3, 8'h0b, 8'h08, 8'h09, 8'h11, 8'h08, 8'h0d, 8'h13, 8'h0c, 8'h0c, 8'h1c, 8'h1c, 8'h1e, 8'h21, 8'h20, 8'h22, 8'h00, 8'h01, 8'h02, 8'h03, 8'h3f, 8'h12, 8'h12, 8'h04, 8'h05, 8'h06, 8'h07, 8'h3f, 8'h12, 8'h12};

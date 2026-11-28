@@ -104,13 +104,13 @@ module mu50_top #(
         else if (ld_done) rom_ok <= dl_bytes == 27'(PACK_SIZE);
     end
 
-    logic          rom_req, rom_ack, wv_req, wv_ack, dm_req, dm_we, dm_ack;
+    logic          rom_req, rom_ack, wv_req, wv_ack, dm_req, dm_we, dm_ack, pf_req, pf_ready, pf_rsp;
     logic [18:1]   rom_addr;
     logic [15:0]   rom_data;
     logic [21:0]   wv_addr;
     logic [4:0]    wv_line;
-    logic [31:0]   wv_data, dm_wdata, dm_rdata;
-    logic [18:0]   dm_addr;
+    logic [31:0]   wv_data, dm_wdata, dm_rdata, pf_rdata;
+    logic [18:0]   dm_addr, pf_addr;
 
     mu50_mem mem (
         .clk, .rst,
@@ -120,6 +120,7 @@ module mu50_top #(
         .rom_req, .rom_addr, .rom_ack, .rom_data,
         .wv_req, .wv_addr, .wv_line, .wv_ack, .wv_data,
         .dm_req, .dm_we, .dm_addr, .dm_wdata, .dm_ack, .dm_rdata,
+        .pf_req, .pf_addr, .pf_ready, .pf_rsp, .pf_rdata,
         .DDRAM_BUSY, .DDRAM_BURSTCNT, .DDRAM_ADDR, .DDRAM_DOUT, .DDRAM_DOUT_READY, .DDRAM_RD,
         .DDRAM_DIN, .DDRAM_BE, .DDRAM_WE
     );
@@ -278,6 +279,7 @@ module mu50_top #(
         .rom_req, .rom_addr, .rom_ack, .rom_data,
         .wv_req, .wv_addr, .wv_line, .wv_ack, .wv_data,
         .dm_req, .dm_we, .dm_addr, .dm_wdata, .dm_ack, .dm_rdata,
+        .pf_req, .pf_addr, .pf_ready, .pf_rsp, .pf_rdata,
         .smp_valid, .smp_l, .smp_r,
         .pre_req, .pre_time, .pre_ack,
         .inj_pending, .inj_pos(ser_t), .inj_time(ser_t),
