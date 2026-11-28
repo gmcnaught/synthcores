@@ -3,11 +3,12 @@
 # MU2000 tests that need no ROMs (the CI entry point; runs from any directory):
 #   y0: tools/sh2_randprog.py still gives the committed test images (tests/y0/SEED.hex), whose
 #       reference traces are hashed in tests/y0/expected.txt (tests/y0_check.sh, local).
-#   y3: the SWP30 HDL (hdl/swp30, AWM2 + mixer) on seeded stimuli (tools/swp30_stimgen.py, random
-#       wave memory) is identical to the reference (ref/swp30, S-MU2000's model) sample by sample,
-#       with every voice record checked after every sample. tests/y3/expected.txt pins each
-#       stimulus's hash and the reference's output hash, so a change in the generator or the
-#       reference shows as such.
+#   y3: the SWP30 HDL (hdl/swp30: AWM2, mixer, MEG) on seeded stimuli (tools/swp30_stimgen.py,
+#       random wave memory; with the option meg, random MEG programs too) is identical to the
+#       reference (ref/swp30, S-MU2000's model) sample by sample, with every voice record and the
+#       MEG's state checked after every sample. tests/y3/expected.txt pins each stimulus's hash
+#       and the reference's output hash, so a change in the generator or the reference shows as
+#       such; its fifth column sets the options (meg, rlat=N and rbusy for the reverb RAM).
 #   y1: srg320's SH-2 (sim/sh2_bench, Verilator) runs the y0 images and the delay-slot test
 #       (tools/sh2_slotpc.py); each trace (state after every instruction, every write, retire and
 #       write cycles) hashes to the reference's with the pipeline model, y0trace --pipe
@@ -74,17 +75,26 @@ y1() {
 
 # RECORD=1 rewrites tests/y3/expected.txt from this run (after checking the HDL)
 y3() {
-    local d="$out/y3ci" ok=0 seed secs want_stim want_ref got_stim got_ref
-    local rec=()
+    local d="$out/y3ci" ok=0 seed secs want_stim want_ref opts got_stim got_ref o
+    local rec=() gargs=() bargs=()
     mkdir -p "$d"
-    while read -r seed secs want_stim want_ref; do
+    while read -r seed secs want_stim want_ref opts; do
         [ -z "$seed" ] || [ "${seed:0:1}" = "#" ] && continue
-        "$py" "$core/tools/swp30_stimgen.py" "$seed" "$d/$seed.txt" "$d/$seed.wave" --seconds "$secs"
+        # options (fifth column, comma-separated): meg (program the MEG), rlat=N, rbusy (reverb RAM)
+        gargs=(); bargs=()
+        for o in ${opts//,/ }; do
+            case $o in
+                meg) gargs+=(--meg) ;;
+                rlat=*) bargs+=(--rlat "${o#rlat=}") ;;
+                rbusy) bargs+=(--rbusy) ;;
+            esac
+        done
+        "$py" "$core/tools/swp30_stimgen.py" "$seed" "$d/$seed.txt" "$d/$seed.wave" --seconds "$secs" ${gargs[@]+"${gargs[@]}"}
         got_stim=$(cat "$d/$seed.txt" "$d/$seed.wave" | sha)
         "$out/swp30_replay" "$d/$seed.wave" "$d/$seed.txt" "$d/$seed.raw" > /dev/null
         got_ref=$(sha < "$d/$seed.raw")
-        rec+=("$seed $secs $got_stim $got_ref")
-        if ! "$out/swp30_bench" "$d/$seed.wave" "$d/$seed.txt" --vcheck --quiet > "$d/$seed.out" 2>&1; then
+        rec+=("$seed $secs $got_stim $got_ref${opts:+ $opts}")
+        if ! "$out/swp30_bench" "$d/$seed.wave" "$d/$seed.txt" --vcheck --quiet ${bargs[@]+"${bargs[@]}"} > "$d/$seed.out" 2>&1; then
             echo "y3 seed $seed: HDL differs from the reference: $(tail -1 "$d/$seed.out")"; ok=1; continue
         fi
         if [ "${RECORD:-0}" != 1 ] && [ "$got_stim" != "$want_stim" ]; then

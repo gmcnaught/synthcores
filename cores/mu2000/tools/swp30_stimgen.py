@@ -24,8 +24,14 @@ filter blocks in every mode with glides, the IIR pair, the envelope with all sta
 releases, mixer routing in all eight modes with attenuations from voices, the MEG return
 registers (inputs 40-4F) and MELI (50-5F), key-on masks over all 64 channels, and reads of the
 registers, the envelope status and the pitch-EG flag (internal port 0 and 4).
-The MEG is not programmed: its program stays zero, which leaves m20-m2F holding the mixer's
-sends (the AWM2 slice stubs the MEG; docs/plan.md, Y3).
+Without --meg the MEG is not programmed: its program stays zero, which leaves m20-m2F holding
+the mixer's sends. --meg also programs it (the MEG slice of Y3): random 64-bit instructions over
+every field (multiplier modes and inputs, t registers, the adder's four operations, shifts and
+the three saturations, flag latches, conditional skips, every m and r write source including
+the LFOs, the random draws and the reverb RAM, the index registers, memory reads and writes
+with and without the index, absolute table reads), the constants, offsets, the 24 LFOs (all
+types, shifts and phases), the memory map, region enables and clears, CPU reads and writes of
+the reverb RAM, program rewrites while it runs, and reads of every MEG register.
 """
 import argparse
 import random
@@ -263,7 +269,131 @@ class Gen:
         self.wa(0x20e, 0)
         self.out.append("%d end" % self.total)
 
-    def run(self, wave_words):
+    # ---- MEG (--meg)
+    def meg_insn(self, pc):
+        r = self.r
+        o = 0
+        def put(lsb, width, v):
+            nonlocal o
+            o |= (v & ((1 << width) - 1)) << lsb
+        if r.random() < 0.04:                       # a conditional skip forward in the block
+            put(63, 1, 1)
+            cond = r.choice([0x00, 0x08, 0x0c, 0x0a, 0x0e, r.randrange(256)])
+            put(0x18, 8, cond)
+            put(0x10, 8, min(0xff, (pc & 0xff) + r.randrange(1, 12)) if r.random() < 0.9 else r.randrange(256))
+            if r.random() < 0.3:
+                put(0x3b, 1, 1); put(0x38, 3, r.randrange(8)); put(0x3c, 1, r.randrange(2))
+            return o
+        put(0x04, 6, r.randrange(64) if r.random() < 0.5 else r.choice([0x20 + r.randrange(16), 0x30 + r.randrange(4)]))
+        put(0x0b, 7, r.randrange(128))
+        put(0x0a, 1, r.random() < 0.5)
+        put(0x12, 1, r.randrange(2)); put(0x13, 1, r.random() < 0.2)
+        put(0x14, 2, r.randrange(4)); put(0x16, 2, r.randrange(4))
+        put(0x18, 2, r.randrange(4)); put(0x1a, 2, r.choice([0, 0, 1, 2, 3]))
+        put(0x1c, 2, r.choice([0, 0, 0, 1, 2, 3])); put(0x1e, 2, r.choice([0, 0, 1, 2, 3]))
+        put(0x20, 1, r.random() < 0.3)
+        if pc % 3 == 0 and r.random() < 0.6:
+            put(0x24, 2, r.choice([1, 2, 2, 3]))
+            put(0x21, 1, r.random() < 0.3); put(0x22, 1, r.random() < 0.15)
+            put(0x23, 1, r.random() < 0.08)
+        elif r.random() < 0.02:
+            put(0x24, 2, r.randrange(4))            # a memory access off the third step
+        if r.random() < 0.6:
+            put(0x27, 6, r.randrange(64) if r.random() < 0.6 else r.choice([0x20 + r.randrange(16), 0x30 + r.randrange(4)]))
+        put(0x2d, 3, r.choice([0, 1, 2, 3, 4, 4, 5, 6, 6, 6, 7]))
+        if r.random() < 0.6:
+            put(0x30, 7, r.randrange(128))
+        put(0x37, 1, r.random() < 0.3)
+        put(0x38, 3, r.randrange(8))
+        put(0x3b, 1, r.random() < 0.3); put(0x3c, 1, r.randrange(2))
+        k = r.random()
+        if k < 0.08: put(0x3d, 1, 1)                 # memory write value
+        elif k < 0.12: put(0x3e, 1, 1)               # index
+        elif k < 0.15: put(0x3d, 2, 3)               # second index
+        return o
+
+    def meg_program(self, words=None):
+        r = self.r
+        start = r.randrange(0x180) if words else 0
+        n = words or 0x180
+        self.wa(0x40f, start)
+        for i in range(n):
+            o = self.meg_insn((start + i) % 0x180)
+            for sel, a in enumerate((0x44e, 0x44f, 0x48e, 0x48f)):
+                self.wa(a, (o >> (48 - 16 * sel)) & 0xffff)
+
+    def meg_consts(self, n):
+        r = self.r
+        for _ in range(n):
+            idx = r.randrange(0x180)
+            v = r.randrange(-0x8000, 0x8000) if r.random() < 0.7 else r.randrange(-0x1000, 0x1000)
+            self.w(idx // 6, 0x21 + 2 * (idx % 6), v)
+
+    def meg_offsets(self, n):
+        r = self.r
+        for _ in range(n):
+            idx = r.randrange(0x80)
+            self.w(idx // 2, 0x30 + (idx & 1), r.randrange(0x10000))
+
+    def meg_lfos(self, n):
+        r = self.r
+        for _ in range(n):
+            i = r.randrange(24)
+            self.w(i // 2, 0x3e + (i & 1), r.randrange(0x10000))
+        if r.random() < 0.8:
+            self.wa(0x40e, 0)
+
+    def meg_map(self):
+        r = self.r
+        base = 0
+        for i in range(8):
+            size = r.choice([0, 0, 1, 1, 2, 3, 4])   # 1 K << size words
+            if r.random() < 0.15:
+                v = r.randrange(0x10000)
+            else:
+                key = min(31, i * 4 + r.randrange(4))
+                v = (key << 11) | (size << 8) | (base & 0xff)
+                base += 1 << size
+            self.wa(0x60e + 0x40 * i, v)
+
+    def meg_read(self):
+        r = self.r
+        k = r.random()
+        if k < 0.3: self.rd((r.randrange(0x180) // 6) << 6 | (0x21 + 2 * r.randrange(6)))
+        elif k < 0.45: self.rd((r.randrange(0x40) << 6) | (0x30 + r.randrange(2)))
+        elif k < 0.55: self.rd((r.randrange(12) << 6) | (0x3e + r.randrange(2)))
+        else: self.rd(r.choice([0x40f, 0x44e, 0x44f, 0x48e, 0x48f, 0x60e, 0x6ce, 0x7ce, 0x80e, 0x84e, 0x98e, 0x98f]))
+
+    def meg_setup(self):
+        self.meg_map()
+        self.meg_program()
+        self.meg_consts(0x180)
+        self.meg_offsets(0x80)
+        self.meg_lfos(24)
+        for i in range(0x10):                         # MEG returns into the mixer
+            self.mixer_regs(i, 0x38)
+
+    def meg_tweak(self):
+        r = self.r
+        k = r.random()
+        if k < 0.25: self.meg_consts(r.randrange(1, 20))
+        elif k < 0.4: self.meg_offsets(r.randrange(1, 8))
+        elif k < 0.5: self.meg_lfos(r.randrange(1, 4))
+        elif k < 0.6: self.meg_program(r.randrange(1, 12))
+        elif k < 0.65: self.meg_map()
+        elif k < 0.75: self.wa(0x80e, r.randrange(0x100) if r.random() < 0.5 else 0)
+        elif k < 0.78: self.wa(0x80f, 1 << r.randrange(8))
+        elif k < 0.88:
+            self.wa(0x94e, r.randrange(4)); self.wa(0x94f, r.randrange(0x10000))
+            if r.random() < 0.5:
+                self.wa(0x98e, r.randrange(0x10000)); self.wa(0x98f, r.randrange(0x10000))
+            else:
+                self.rd(0x98e); self.rd(0x98f)
+        else:
+            for _ in range(r.randrange(1, 4)):
+                self.meg_read()
+
+    def run(self, wave_words, meg=False):
         r = self.r
         # power-on: some mixer routes for the MEG returns and MELI, and every voice once
         for i in range(0x20):
@@ -274,8 +404,12 @@ class Gen:
                 self.mixer_regs(c)
         for i in range(16):
             self.meli(i, r.randrange(-(1 << 26), 1 << 26))
+        if meg:
+            self.meg_setup()
         while self.n < self.total:
             k = r.random()
+            if meg and r.random() < 0.06:
+                self.meg_tweak()
             if k < 0.02:
                 chans = r.sample(range(64), r.choice([1, 1, 2, 4, 8, 16]))
                 self.note_on(chans, wave_words)
@@ -295,6 +429,7 @@ def main():
     ap.add_argument("--seconds", type=float, default=0.25)
     ap.add_argument("--wave-mb", type=int, default=4)
     ap.add_argument("--dense")
+    ap.add_argument("--meg", action="store_true")
     a = ap.parse_args()
     size = a.wave_mb << 20
     wr = random.Random(a.seed * 7919 + 1)
@@ -304,7 +439,7 @@ def main():
     if a.dense:
         g.dense(size // 4, a.dense)
     else:
-        g.run(size // 4)
+        g.run(size // 4, a.meg)
     with open(a.stim, "w") as f:
         f.write("\n".join(g.out) + "\n")
 
