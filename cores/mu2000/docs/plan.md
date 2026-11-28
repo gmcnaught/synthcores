@@ -366,6 +366,45 @@ The A/D is the die-A pair of mid-speed units (`SH_ADC_MS`, 4 channels each, inte
 FFFF8400-840F, ADCSR FFFF8410/8411), which the firmware reads byte- and word-wide; S-MU2000's SCAN-mode
 fix (`doc/upstream.md` #28) is part of the gate.
 
+### Slave SWP30 MEG: does the firmware use it? [OBS, 2026-11-28]
+
+Question: can the HDL leave the slave chip's MEG out (a fixed or empty program) and stay
+bit-exact? Method (`tools/slave_meg/`, local, needs the ROMs): each case is rendered by the patched
+reference with the Y0 log (`--boot 8`), split per chip, and the slave's stimulus is replayed on the
+reference SWP30 twice, with and without every MEG write (program, map, constants, offsets, LFO,
+reverb RAM). Compared: the slave's 98 outputs every sample (voices, MELO 0-15, MEG sends, DAC)
+and its register reads.
+
+- **The firmware programs the slave's MEG in every case.** Boot: 3,850 program, 969 constant,
+  224 offset, 49 LFO, 8 map and 15 reverb-RAM writes (master: 3,402 / 1,045 / 268 / 38 / 8 / 14).
+  After each XG reset the slave gets the same 2,310 program writes (62 of S-MU2000's 63 cases;
+  `midreset`, with three resets, gets 6,930) with the same values in every case: a fixed program
+  (439 distinct program words, 76 constant values, one offset value). No MEG reads.
+- **S-MU2000's 63 cases plus `sx_sysfx`** (96 held voices, reverb/chorus/variation types
+  changed, variation as a system effect, sends at 127): the slave's outputs and reads are
+  **identical without its MEG** in all 64. Only `calshort` and `sx_sysfx` put voices on the
+  slave (979,275 and 1,408,090 nonzero MELO values); their MEG sends stay 0. So reverb, chorus and
+  system variation run on the master only.
+- **Insertion effects on parts whose voices reach the slave: the slave's MEG is used.** The slave
+  then gets extra program writes (3,080 for insertion blocks 1-2, 3,850 for blocks 3-4, 4,620 for
+  all four plus variation as insertion, against 2,310), its MEG sends are nonzero, and without its
+  MEG its MELO 0-3 differ from the first notes on:
+
+  | Case (96 held voices) | Slave MEG sends nonzero | Without the slave MEG |
+  |---|---|---|
+  | `sx_ins12`: insertion blocks 1-2 on parts 16, 15 | 349,128 | differs from sample 420,778 |
+  | `sx_ins12_low`: blocks 1-2 on parts 1, 2 | 323,348 | differs from sample 415,075 |
+  | `sx_ins34`: blocks 3-4 on parts 16, 15 | 696,861 | differs from sample 420,808 |
+  | `sx_ins_a`: blocks 1-4 + variation as insertion, port A | 897,417 | differs from sample 419,883 |
+  | `sx_ins_b`: the same on port B parts | 882,526 | differs from sample 417,303 |
+
+  `ins2` (variation as insertion and block 1 on parts 1-2, two voices) stays on the master and is
+  identical without the slave MEG.
+- **Inferred:** the firmware runs each active insertion effect on both chips, each for the voices
+  it holds. The slave MEG can be left out only if insertion effects are given up for voices beyond
+  the first 64 (a difference from the reference in those cases), so it stays for exactness.
+  Variation as insertion alone with spilled voices was not tested separately [UNK].
+
 ## Open questions
 
 - **Fit (Y3):** whether the SH-2, its peripherals and the SWP30 fit beside the framework on the
