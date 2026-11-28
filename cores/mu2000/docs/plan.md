@@ -94,15 +94,15 @@ S-MU2000 reads them [OBS, README]:
 - SH-2 core: generated from the reference's `sh.cpp` / `sh2.cpp` by a tool like
   `cores/mu50/tools/h8h_gen.py`, so traces and cycle counts match by construction.
 - **Existing SH-2 HDL** (checked 2026-11-28): srg320's `SH_core.sv` (857 lines, `VER` 0 = SH-1,
-  1 = SH-2), used by `MiSTer-devel/Saturn_MiSTer` (with SH7604 and SH7034 peripheral sets) and
-  `S32X_MiSTer`, and in srg320's own `SH` repository [OBS]. Not the base here:
+  1 = SH-2), used by `MiSTer-devel/Saturn_MiSTer` (with SH7604 and SH7034 peripheral sets),
+  `S32X_MiSTer` and `Arcade-PsikyoSH2_MiSTer`, and in srg320's own `SH` repository [OBS]. Not the base here:
     - **Timing:** it is a five-stage pipeline with load-use and bus-wait stalls (`IF_STALL`,
       `ID_STALL`, `EX_STALL`, `MAWB_STALL`, `BUS_WAIT`) [OBS]. The reference counts fixed cycles
       per instruction in `sh.cpp` (33 `icount` decrements) [OBS]. Lockstep needs the reference's
       counts; the pipeline's would move SWP30 writes between samples [INF].
     - **Peripherals:** the SH7043's are the SH7040 series' (MTU, CMT, A/D, its INTC); the
       Saturn core has the SH7604's (FRT, DIVU, cache) and the SH7034's (ITU, PFC) [OBS].
-    - **Licence:** no LICENSE file in any of the three repositories and no header in the `rtl/SH`
+    - **Licence:** no LICENSE file in any of these repositories and no header in the `rtl/SH`
       files; only the MiSTer template top (`Saturn.sv`) and `sys/` carry the GPL-2.0-or-later
       header [OBS]. Using it would need srg320's statement of terms, and GPL terms would make this
       core GPL rather than MIT.
