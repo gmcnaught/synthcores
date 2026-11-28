@@ -21,7 +21,8 @@ n=200; update=0
 for a in "$@"; do case "$a" in --update) update=1 ;; *) n=$a ;; esac; done
 sha() { if command -v sha256sum >/dev/null; then sha256sum | cut -c1-64; else shasum -a 256 | cut -c1-64; fi; }
 ref="$("$core/ref/build.sh")"
-y0="$(ls "$ref"/build*/y0trace | head -1)"
+y0=""   # the interpreter build's y0trace (build/ or build-linux/ ...), not build-cosim/
+for d in "$ref"/build*; do [ "$d" != "$ref/build-cosim" ] && [ -x "$d/y0trace" ] && { y0="$d/y0trace"; break; }; done
 table="$("$core/tools/sh2_decode/build.sh")"
 bench="$("$core/sim/build_sh2_bench.sh")"
 work="$core/out/y1check"; rm -rf "$work"; mkdir -p "$work"

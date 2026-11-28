@@ -1,0 +1,301 @@
+diff --git a/Makefile b/Makefile
+index a9ea250..e0da78a 100644
+--- a/Makefile
++++ b/Makefile
+@@ -333,6 +333,16 @@ SRCS := \
+ 	src/mame/cpu/sh_port.cpp \
+ 	src/mame/cpu/sh_sci.cpp
+ 
++# synthcores MU2000 Y2: SMU_COSIM_DIR=<verilated sh2_cosim> builds srg320's SH_core into the reference
++# (src/sh2_cosim.cpp; MU2000_COSIM=1 selects it at run time). Use its own BUILD directory.
++ifdef SMU_COSIM_DIR
++VERILATOR_ROOT ?= $(shell verilator --getenv VERILATOR_ROOT)
++SRCS += src/sh2_cosim.cpp
++SMU_PERIPH_DIR ?= $(SMU_COSIM_DIR)/../vperiph
++CXXFLAGS += -DSMU_COSIM=1 -I$(SMU_COSIM_DIR) -I$(SMU_PERIPH_DIR) -I$(VERILATOR_ROOT)/include -I$(VERILATOR_ROOT)/include/vltstd
++LDFLAGS += $(SMU_COSIM_DIR)/libVsh2_cosim.a $(SMU_PERIPH_DIR)/libVsh7043_periph_cosim.a $(SMU_COSIM_DIR)/libverilated.a -pthread
++endif
++
+ OBJS := $(SRCS:%.cpp=$(BUILD)/%.o)
+ 
+ ifeq ($(PLATFORM),windows)
+diff --git a/src/mame/cpu/sh2.cpp b/src/mame/cpu/sh2.cpp
+index d897709..a5bd69e 100644
+--- a/src/mame/cpu/sh2.cpp
++++ b/src/mame/cpu/sh2.cpp
+@@ -81,13 +81,30 @@ void sh2_device::device_reset()
+ 	m_cpu_off = 0;
+ 	m_internal_irq_vector = 0;
+ 	m_cache_dirty = true;
++	if (cosim_enabled())
++		cosim_reset();
+ }
+ 
++#ifndef SMU_COSIM
++// synthcores MU2000 Y2: without SMU_COSIM the co-simulation is not built
++bool sh2_device::cosim_enabled() { return false; }
++void sh2_device::cosim_reset() {}
++void sh2_device::cosim_run() {}
++void sh2_device::cosim_stats(u64 &cycles, u64 &waits, u64 &ints, u64 &refreshes) { cycles = waits = ints = refreshes = 0; }
++u32 sh2_device::cosim_shadow_read(offs_t, int) { return 0; }
++void sh2_device::cosim_shadow_write(offs_t, u32, int) {}
++void sh2_device::cosim_shadow_step(const void *) {}
++void sh2_device::cosim_periph_catch_up(u64) {}
++void sh2_device::cosim_periph_compare(const char *) {}
++#endif
++
+ // S-MU2000: memory_space_config() と create_disassembler() は MAME のデバッガと
+ // メモリ機構のためのもの。どちらも持たないので削除した。
+ 
+ uint8_t sh2_device::read_byte(offs_t offset)
+ {
++	if (m_shadow)
++		return uint8_t(cosim_shadow_read(offset, 1));
+ 	if (offset < 0x40000000)
+ 		return m_program->read_byte(offset & m_am);
+ 
+@@ -96,6 +113,8 @@ uint8_t sh2_device::read_byte(offs_t offset)
+ 
+ uint16_t sh2_device::read_word(offs_t offset)
+ {
++	if (m_shadow)
++		return uint16_t(cosim_shadow_read(offset, 2));
+ 	if (offset < 0x40000000)
+ 		return m_program->read_word(offset & m_am);
+ 
+@@ -104,6 +123,8 @@ uint16_t sh2_device::read_word(offs_t offset)
+ 
+ uint32_t sh2_device::read_long(offs_t offset)
+ {
++	if (m_shadow)
++		return uint32_t(cosim_shadow_read(offset, 4));
+ 	// The cached (0x00000000) and cache-through (0x20000000) windows
+ 	// end up mirroring each other
+ 	if (offset < 0x40000000)
+@@ -120,6 +141,11 @@ uint16_t sh2_device::decrypted_read_word(offs_t offset)
+ 
+ void sh2_device::write_byte(offs_t offset, uint8_t data)
+ {
++	if (m_shadow)
++	{
++		cosim_shadow_write(offset, data, 1);
++		return;
++	}
+ 	if (offset < 0x40000000)
+ 	{
+ 		m_program->write_byte(offset & m_am, data);
+@@ -131,6 +157,11 @@ void sh2_device::write_byte(offs_t offset, uint8_t data)
+ 
+ void sh2_device::write_word(offs_t offset, uint16_t data)
+ {
++	if (m_shadow)
++	{
++		cosim_shadow_write(offset, data, 2);
++		return;
++	}
+ 	if (offset < 0x40000000)
+ 	{
+ 		m_program->write_word(offset & m_am, data);
+@@ -142,6 +173,11 @@ void sh2_device::write_word(offs_t offset, uint16_t data)
+ 
+ void sh2_device::write_long(offs_t offset, uint32_t data)
+ {
++	if (m_shadow)
++	{
++		cosim_shadow_write(offset, data, 4);
++		return;
++	}
+ 	if (offset < 0x40000000)
+ 	{
+ 		m_program->write_dword(offset & m_am, data);
+@@ -258,6 +294,12 @@ void sh2_device::execute_run()
+ 		return;
+ 	}
+ 
++	if (m_cosim)
++	{
++		cosim_run();
++		return;
++	}
++
+ 	const bool use_jit = jit_enabled();
+ 	do
+ 	{
+diff --git a/src/mame/cpu/sh2.h b/src/mame/cpu/sh2.h
+index db555fc..5442d0a 100644
+--- a/src/mame/cpu/sh2.h
++++ b/src/mame/cpu/sh2.h
+@@ -64,6 +64,29 @@ protected:
+ 
+ 	uint32_t m_test_irq = 0;
+ 	int32_t m_internal_irq_vector = 0;
++
++	// synthcores MU2000 Y2: srg320's SH_core in place of the interpreter (MU2000_COSIM=1, in a tree
++	// built with SMU_COSIM; cores/mu2000/ref/sh2_cosim.cpp)
++	void *m_cosim = nullptr;
++	static bool cosim_enabled();
++	void cosim_reset();
++	void cosim_run();
++	// lockstep check: the interpreter shadows the core (its data accesses go to these)
++	bool m_shadow = false;
++	u32 cosim_shadow_read(offs_t a, int size);
++	void cosim_shadow_write(offs_t a, u32 v, int size);
++	void cosim_shadow_step(const void *retire);
++	// the peripheral HDL check: a catch-up (internal_update) at current_time
++	void cosim_periph_catch_up(u64 current_time);
++public:
++	void cosim_periph_compare(const char *where);
++protected:
++public:
++	void cosim_stats(u64 &cycles, u64 &waits, u64 &ints, u64 &refreshes);
++	bool cosim_active() const { return m_cosim != nullptr; }
++protected:
++	virtual class sh_bsc_device *cosim_bsc() { return nullptr; }
++	virtual void cosim_interrupt_taken(int vector) {}
+ 	int8_t m_nmi_line_state = 0;
+ 
+ private:
+diff --git a/src/mame/cpu/sh7042.cpp b/src/mame/cpu/sh7042.cpp
+index d050c31..b9e9db6 100644
+--- a/src/mame/cpu/sh7042.cpp
++++ b/src/mame/cpu/sh7042.cpp
+@@ -278,6 +278,8 @@ TIMER_CALLBACK_MEMBER(sh7042_device::event_timer_tick)
+ void sh7042_device::internal_update(u64 current_time)
+ {
+ 	u64 event_time = 0;
++	if (m_cosim)
++		cosim_periph_catch_up(current_time);   // synthcores MU2000 Y2: the peripheral HDL catches up too
+ 
+ 	add_event(event_time, m_adc0->internal_update(current_time));
+ 	if(m_adc1)
+diff --git a/src/mame/cpu/sh7042.h b/src/mame/cpu/sh7042.h
+index f5bfa6b..2e7415c 100644
+--- a/src/mame/cpu/sh7042.h
++++ b/src/mame/cpu/sh7042.h
+@@ -133,6 +133,9 @@ protected:
+ 	virtual void device_start() override ATTR_COLD;
+ 	virtual void device_reset() override ATTR_COLD;
+ 	virtual void sh2_exception_internal(const char *message, int irqline, int vector) override;
++	// synthcores MU2000 Y2: the co-simulated core's bus timing and interrupt acknowledge
++	virtual class sh_bsc_device *cosim_bsc() override { return m_bsc.target(); }
++	virtual void cosim_interrupt_taken(int vector) override { m_intc->interrupt_taken(0, vector); }
+ 
+ 
+ private:
+diff --git a/src/mame/cpu/sh_cmt.cpp b/src/mame/cpu/sh_cmt.cpp
+index de40a99..e96b10e 100644
+--- a/src/mame/cpu/sh_cmt.cpp
++++ b/src/mame/cpu/sh_cmt.cpp
+@@ -13,6 +13,8 @@
+ #include "sh7042.h"
+ #include "sh_intc.h"
+ 
++void (*g_y2_cmt_irq)(int) = nullptr;
++
+ DEFINE_DEVICE_TYPE(SH_CMT, sh_cmt_device, "sh_cmt", "SH2/704x CMT")
+ 
+ sh_cmt_device::sh_cmt_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock) :
+@@ -52,7 +54,11 @@ void sh_cmt_device::catch_up(int i, u64 current_time)
+ 	if(m_next_event[i] && current_time >= m_next_event[i]) {
+ 		m_csr[i] |= 0x80;
+ 		if(BIT(m_csr[i], 6))
++		{
++			if (g_y2_cmt_irq)
++				g_y2_cmt_irq(i);   // synthcores MU2000 Y2: the peripheral HDL check counts the raises
+ 			m_intc->internal_interrupt(m_intc_vector[i]);
++		}
+ 		cnt_update(i, current_time);
+ 	}
+ }
+diff --git a/src/mame/cpu/sh_cmt.h b/src/mame/cpu/sh_cmt.h
+index b8e926c..0842965 100644
+--- a/src/mame/cpu/sh_cmt.h
++++ b/src/mame/cpu/sh_cmt.h
+@@ -78,6 +78,9 @@ protected:
+ 	void catch_up(int clk, u64 current_time);   // S-MU2000
+ };
+ 
++// synthcores MU2000 Y2: called with the channel when the CMT raises CMI (the peripheral HDL check)
++extern void (*g_y2_cmt_irq)(int);
++
+ DECLARE_DEVICE_TYPE(SH_CMT, sh_cmt_device)
+ 
+ #endif // MAME_CPU_SH_SH_CMT_H
+diff --git a/src/mame/cpu/sh_intc.cpp b/src/mame/cpu/sh_intc.cpp
+index b755622..fccee6e 100644
+--- a/src/mame/cpu/sh_intc.cpp
++++ b/src/mame/cpu/sh_intc.cpp
+@@ -13,6 +13,11 @@
+ 
+ #include "sh7042.h"
+ 
++// synthcores MU2000 Y2: the peripheral HDL check sees every raise, IRQ line change and taken
++void (*g_y2_intc_raise)(int) = nullptr;
++void (*g_y2_intc_line)(int, int) = nullptr;
++void (*g_y2_intc_taken)(int) = nullptr;
++
+ DEFINE_DEVICE_TYPE(SH_INTC, sh_intc_device, "sh_intc", "SH interrupt controller")
+ 
+ const u8 sh_intc_device::pribit[0x100] = {
+@@ -61,6 +66,8 @@ void sh_intc_device::device_reset()
+ 
+ void sh_intc_device::interrupt_taken(int irqline, int vector)
+ {
++	if (g_y2_intc_taken)
++		g_y2_intc_taken(vector);
+ 	// Don't clear an external interrupt which is level and still active
+ 	if(vector < 64 || vector >= 72 || BIT(m_icr, 7-(vector & 7)) || !BIT(m_lines, vector & 7))
+ 		m_pending[vector >> 5] &= ~(1 << (vector & 31));
+@@ -94,12 +101,16 @@ void sh_intc_device::update_irq()
+ 
+ void sh_intc_device::internal_interrupt(int vector)
+ {
++	if (g_y2_intc_raise)
++		g_y2_intc_raise(vector);
+ 	m_pending[vector >> 5] |= 1 << (vector & 31);
+ 	update_irq();
+ }
+ 
+ void sh_intc_device::set_input(int inputnum, int state)
+ {
++	if (g_y2_intc_line)
++		g_y2_intc_line(inputnum, state);
+ 	if(int(BIT(m_lines, inputnum)) == state)
+ 		return;
+ 	// S-MU2000: **線の状態を覚える**。覚えていないと、下の 2 つが効かない。
+diff --git a/src/mame/cpu/sh_intc.h b/src/mame/cpu/sh_intc.h
+index f75334f..02f166f 100644
+--- a/src/mame/cpu/sh_intc.h
++++ b/src/mame/cpu/sh_intc.h
+@@ -60,6 +60,10 @@ protected:
+ 	void update_irq();
+ };
+ 
++extern void (*g_y2_intc_raise)(int);
++extern void (*g_y2_intc_line)(int, int);
++extern void (*g_y2_intc_taken)(int);
++
+ DECLARE_DEVICE_TYPE(SH_INTC, sh_intc_device)
+ 
+ #endif // MAME_CPU_SH_SH_INTC_H
+diff --git a/src/y0trace.cpp b/src/y0trace.cpp
+index 7051b04..8e3bfa9 100644
+--- a/src/y0trace.cpp
++++ b/src/y0trace.cpp
+@@ -167,6 +167,16 @@ int main(int argc, char **argv)
+ 		std::fprintf(c.out, "W %llu %d %08x %0*x\n", (unsigned long long)cpu.total_cycles(), size,
+ 		             u32(a) & ~u32(size - 1), size * 2, v & mask);
+ 	};
++	// synthcores MU2000 Y2: with MU2000_COSIM=1 (a build-cosim tree) srg320's core runs the image;
++	// there is no retire hook, so it runs MU2000_COSIM_CYCLES cycles (default 100000) and prints
++	// the writes (W lines, cycle = the core's cycle of the write)
++	if (cpu.cosim_active()) {
++		const char *e = std::getenv("MU2000_COSIM_CYCLES");
++		const u64 cycles = e && *e ? std::strtoull(e, nullptr, 0) : 100000;
++		for (u64 k = 0; k < cycles; k++)
++			mu.run_cycles(1);
++		return 0;
++	}
+ 	// with --pipe the reference runs ahead of the model; it stops when the model retires the
+ 	// stop PC (max still counts the reference's instructions, plus room for the run-ahead)
+ 	while (c.count < max + (c.pipe ? 16 : 0) && !c.stop)
