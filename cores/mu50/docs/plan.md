@@ -17,6 +17,17 @@ what is still open.
   MAME's comments say the MEG programs are internal, not dumpable, and were reimplemented
   [OBS, swp00.cpp header]. The HDL matches MAME's integer behaviour; MAME's error against a real
   MU50 is out of scope.
+- **One exception, compressed samples** (issue #94, `mame/patches/0004-mu50-swp00-dpcm.patch`):
+  the reference decodes format-3 (DPCM) samples as the chip does, not as MAME `db140b2d` does.
+  The form is S-MU2000's (tarboh/S-MU2000 `doc/upstream.md` #19, its SWP30 fix): the delta
+  decays by floor((k*Deff + r)/d) with the remainder r carried, from the amount Deff actually
+  added after the clamp. On Olivier Galibert's real-chip capture (`og.kervella.org/piano-58.txt`,
+  from the discussion of MAME commit b75872cb; SWP00, format 0x12 = mode 2, scale 4) it matches
+  79,999 of 79,999 samples; MAME's form matches 2 and drifts a mean 11,561 away
+  (`tools/dpcm_capture_check.py`). The corpus piano (`basic`, GrandPno) uses that same format, so the
+  `basic`, `dump` and `effects` sample hashes changed; `vibes` uses mode 3 only, which is
+  unchanged. Other modes and scales on the SWP00 are not covered by the capture (S-MU2000 matched
+  them on the SWP20). The patch keeps MAME's state layout: `m_dpcm_delta` holds delta * 256 + (-r).
 - **Integer model** [OBS]: `swp00.cpp` (2,398 lines) uses `double` only in two debug helpers
   (`sx7`, `sx9`); the sound path is integer. A bit-exact output gate is possible.
 - **MAME build:** a `../mame-mu50` checkout of upstream master (2026-11-27 or later) with this

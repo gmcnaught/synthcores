@@ -6,7 +6,7 @@
 # register after every sample).
 # Usage: tests/u3_run.sh SEED [SECONDS] [swp00_stimgen options...]
 #   RECORD=1 also stores the logs and MAME's sample hash in tests/u3/ (the CI cases).
-# Needs ../mame-mu50 (mame/patches/ 0001 and 0002) and the benches (cmake -S sim -B out/sim).
+# Needs ../mame-mu50 (mame/patches/0001-0004) and the benches (cmake -S sim -B out/sim).
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# U4 check (local, needs the MU50 ROMs and ../mame-mu50 with mame/patches/0001-0003): the whole
+# U4 check (local, needs the MU50 ROMs and ../mame-mu50 with mame/patches/0001-0004): the whole
 # board (hdl/mu50_board.sv: H8/3003, peripherals, RAM, SWP00, LCD) runs the v1.05 firmware on
 # sim/mu50_bench.cpp from power-on and its samples are identical to MAME's for every corpus case
 # (tests/midi/*.txt, 18 s each): the bench's sample file must hash to the rawhash column of

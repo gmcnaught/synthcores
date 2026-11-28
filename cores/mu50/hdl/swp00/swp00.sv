@@ -493,9 +493,9 @@ module swp00
             S_V_DPCMB: begin : dpcm
                 logic [47:0] r;
                 logic [31:0] p;
-                r = dpcm_sample(v.format, v.dpcm_s1, v.dpcm_delta, b0_3[8*dbyte +: 8]);
+                r = dpcm_step(v.format, v.dpcm_s1, v.dpcm_delta, b0_3[8*dbyte +: 8]);
                 p = v.dpcm_pos + 32'd1;
-                v.dpcm_s0 <= v.dpcm_s1; v.dpcm_s1 <= r[47:32]; v.dpcm_delta <= dpcm_decay(v.format, r[31:0]);
+                v.dpcm_s0 <= v.dpcm_s1; v.dpcm_s1 <= r[47:32]; v.dpcm_delta <= r[31:0];
                 v.dpcm_pos <= p;
                 dbyte <= dbyte + 2'd1;
                 st <= S_V_DPCMB;
