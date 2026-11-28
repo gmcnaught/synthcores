@@ -31,8 +31,8 @@ target_include_directories(swp30_bench_trace PRIVATE "${REF}")
 verilate(swp30_bench_trace SOURCES "${HDL}/swp30/swp30_pkg.sv" "${HDL}/swp30/swp30_meg.sv" "${HDL}/swp30/swp30.sv"
          INCLUDE_DIRS "${HDL}/swp30" TOP_MODULE swp30 PREFIX Vswp30 VERILATOR_ARGS ${VFLAGS} --public-flat-rw +define+MEG_TRACE)
 
-# two SWP30 chips wired as the MU2000 against a firmware log (milestone Y3)
+# the MU2000's two SWP30 chips on one datapath (NCHIP = 2) against a firmware log (milestone Y3)
 add_executable(swp30_pair_bench swp30_pair_bench.cpp ${REF_SRC})
 target_include_directories(swp30_pair_bench PRIVATE "${REF}")
 verilate(swp30_pair_bench SOURCES "${HDL}/swp30/swp30_pkg.sv" "${HDL}/swp30/swp30_meg.sv" "${HDL}/swp30/swp30.sv"
-         INCLUDE_DIRS "${HDL}/swp30" TOP_MODULE swp30 PREFIX Vswp30 VERILATOR_ARGS ${VFLAGS})
+         INCLUDE_DIRS "${HDL}/swp30" TOP_MODULE swp30 PREFIX Vswp30_pair VERILATOR_ARGS ${VFLAGS} -GNCHIP=2)
