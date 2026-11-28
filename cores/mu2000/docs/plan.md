@@ -153,13 +153,13 @@ Y1 and Y3 run in parallel, as U1 and U3 did for the MU50: they share nothing but
   reference. Loading samples (SmartMedia) is out of scope.
 - **SCI4 and PLG:** the firmware needs SCI4's registers and interrupt to reach its main loop
   [OBS, `doc/design.md`]; the core has SCI4 with no boards.
-- **Licence: needs srg320's terms before `modules/srg320-sh/` is committed.** No LICENSE file
-  in Saturn_MiSTer, S32X_MiSTer, Arcade-PsikyoSH2_MiSTer or srg320/SH, and no header in the
-  `rtl/SH` files; only the MiSTer template top (`Saturn.sv`) and `sys/` carry
-  GPL-2.0-or-later [OBS]. Asking srg320 (an issue on `srg320/SH`) is an external post and waits
-  for the user. If the terms are GPL, the MU2000 core is GPL (as the SC-55 core is) rather than
-  MIT; the parts written from S-MU2000 and MAME keep the BSD-3-Clause notices in `NOTICE`, and
-  `ref/` stays BSD-3-Clause. Y0 and Y3 do not use srg320's code and can start meanwhile.
+- **Licence: GPL-2.0-or-later** (user, 2026-11-28), as the Saturn core. srg320 gave the user
+  verbal approval to use the SH-2 core; it is widely reused across MiSTer cores. The repositories
+  themselves carry no LICENSE file and the `rtl/SH` files no header; only the MiSTer template top
+  (`Saturn.sv`) and `sys/` carry GPL-2.0-or-later [OBS]. `modules/srg320-sh/` records the source
+  commit and the approval in its README. The parts written from S-MU2000 and MAME keep their
+  BSD-3-Clause notices in `NOTICE` (compatible with GPL-2.0-or-later); `ref/` stays
+  BSD-3-Clause.
 - **MU50 side note:** S-MU2000's `doc/upstream.md` #19 reports that MAME's compressed-sample
   decoding (the step zeroed when a sample clamps, the division remainder dropped) differs from
   the real chip, and its version matches 70,000 samples of a real SWP00 capture. MAME's
