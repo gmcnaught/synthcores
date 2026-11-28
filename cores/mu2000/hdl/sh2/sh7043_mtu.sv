@@ -64,6 +64,7 @@ module sh7043_mtu (
     logic [15:0] rd [3];
     logic [47:0] ev [3];
     logic [5:0]  rs [3];
+    generate
     for (genvar g = 0; g < 3; g++) begin : ch
         localparam int TG = g == 1 ? 2 : 4;
         localparam logic [7:0] TM = g == 1 ? 8'h4c : 8'h60;
@@ -81,6 +82,7 @@ module sh7043_mtu (
             .rdata(rd[g]), .raise(rs[g]), .event_time(ev[g])
         );
     end
+    endgenerate
     assign raise0 = rs[0];
     assign raise1 = rs[1];
     assign raise3 = rs[2];
