@@ -17,13 +17,15 @@ src="${S_MU2000_SRC:-$(cd "$core/../../.." && pwd)/s-mu2000}"
 [ -d "$src/.git" ] || src=https://github.com/tarboh/S-MU2000.git
 dst="${MU2000_REF:-$core/out/ref}"
 stamp="$dst/.synthcores-stamp"
-want="$PIN $(cat "$here"/patches/*.patch | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)"
+want="$PIN $(cat "$here"/patches/*.patch "$here"/sh2_pipe_model.h | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)"
 
 if [ ! -f "$stamp" ] || [ "$(cat "$stamp")" != "$want" ]; then
     rm -rf "$dst"
     git clone -q "$src" "$dst" >&2
     git -C "$dst" checkout -q --detach "$PIN"
     for p in "$here"/patches/*.patch; do git -C "$dst" apply "$p"; done
+    # Y1: the pipeline timing model (GPL-2.0-or-later, from srg320's core) for y0trace --pipe
+    cp "$here/sh2_pipe_model.h" "$dst/src/sh2_pipe_model.h"
     echo "$want" > "$stamp"
 fi
 jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
