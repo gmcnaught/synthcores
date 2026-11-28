@@ -17,6 +17,7 @@ module p2k_cpu (
 	input  logic [15:0] ext_din,
 	input  logic        u1_rxd, u2_rxd,
 	output logic        u1_txd, u2_txd,
+	output logic        u1_rx_full,   // UART1 receive FIFO full (mcf5206e_periph)
 	input  logic [7:0]  pp_in,
 	output logic [7:0]  pp_out, pp_ddr,
 	output logic [31:0] mbar_out,
@@ -66,7 +67,7 @@ module p2k_cpu (
 	mcf5206e_periph per (
 		.clk(clk), .ce_sys(ce_sys), .reset(!reset_n), .sel(per_sel && clkena), .wr(busstate == 2'b11), .offs({addr[9:1], 1'b0}),
 		.uds(uds), .lds(lds), .din(dout), .dout(per_dout), .ipl(ipl), .warp_level(warp_level),
-		.u1_rxd(u1_rxd), .u2_rxd(u2_rxd), .u1_txd(u1_txd), .u2_txd(u2_txd),
+		.u1_rxd(u1_rxd), .u2_rxd(u2_rxd), .u1_txd(u1_txd), .u2_txd(u2_txd), .u1_rx_full(u1_rx_full),
 		.pp_in(pp_in), .pp_out(pp_out), .pp_ddr(pp_ddr)
 	);
 endmodule

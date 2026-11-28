@@ -157,8 +157,13 @@ always @(posedge clk_sys)
 	endcase
 
 // MIDI in
-wire midi_rxd_s, midi_byte;
-p2k_midi #(.CLK_HZ(88_200_000)) midi(.clk(clk_sys), .rst(rst_hard), .uart_rxd(UART_RXD), .cpu_rxd(midi_rxd_s), .activity(midi_byte));
+// bytes wait in p2k_midi while UART1's receive FIFO is full (clk_cpu, into clk_sys), so a CPU that is
+// held up loses none to a UART overrun
+wire midi_rxd_s, midi_byte, midi_rx_full;
+reg  midi_hold = 0;
+always @(posedge clk_sys) midi_hold <= midi_rx_full;
+p2k_midi #(.CLK_HZ(88_200_000)) midi(.clk(clk_sys), .rst(rst_hard), .uart_rxd(UART_RXD), .hold(midi_hold),
+	.cpu_rxd(midi_rxd_s), .activity(midi_byte), .dropped());
 reg midi_rxd_c = 1;
 always @(posedge clk_cpu) midi_rxd_c <= midi_rxd_s;
 wire midi_txd;
@@ -275,7 +280,7 @@ p2k_board #(.SYS_HZ(88_200_000), .SMP_BASE(SMP_BASE), .FX_BASE(FX_BASE), .BABY_B
 	.clk_sys(clk_sys), .clk_cpu(clk_cpu), .rst(rst_hard), .cpu_hold(cpu_hold),
 	.buttons(panel_buttons), .enc_step(enc_step), .enc_dir(enc_dir), .master_adc(vol),
 	.filter_on(~status[4]), .fx_on(~status[5]),
-	.midi_rxd(midi_rxd_c), .midi_txd(midi_txd),
+	.midi_rxd(midi_rxd_c), .midi_txd(midi_txd), .midi_rx_full(midi_rx_full),
 	.big_words(big_words), .baby_words(baby_words), .flash_slot({2'b00, slot_flash}),
 	.fl_dirty(fl_dirty), .fl_dirty_slot(fl_dirty_slot), .fl_dirty_region(fl_dirty_region),
 	.audio_l(audio_l), .audio_r(audio_r), .audio_strobe(audio_strobe),

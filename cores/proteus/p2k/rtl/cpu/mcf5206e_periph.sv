@@ -23,6 +23,7 @@ module mcf5206e_periph #(
 	// UARTs (idle high)
 	input  logic        u1_rxd, u2_rxd,
 	output logic        u1_txd, u2_txd,
+	output logic        u1_rx_full,   // UART1 receive FIFO full (3 characters): a 4th overruns
 	// parallel port
 	input  logic [7:0]  pp_in,
 	output logic [7:0]  pp_out, pp_ddr
@@ -110,6 +111,7 @@ module mcf5206e_periph #(
 		logic        rxd_q;
 	} uart_t;
 	uart_t ua, ub;
+	assign u1_rx_full = ua.rxn == 2'd3;
 
 	function automatic logic [7:0] uart_usr(uart_t u);
 		// bit 0 RxRDY, 1 FFULL, 2 TxRDY, 3 TxEMP, 4 OE
