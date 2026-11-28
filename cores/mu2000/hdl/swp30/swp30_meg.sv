@@ -136,16 +136,16 @@ module swp30_meg (
     // program: 64-bit words as four 16-bit RAMs (word 0 = bits 63-48) and the constants
     logic [8:0]  pa;                 // read address (fetch, or the register access)
     logic [15:0] pq [5];
-    logic        pre;                // read enable
+
     logic [4:0]  pwe;
     logic [8:0]  pwa;
     logic [15:0] pwd;
     genvar gk;
     generate
         for (gk = 0; gk < 5; gk++) begin : prgram
-            logic [15:0] ram [384];
+            logic [15:0] ram [512];      // 384 used; a full 9-bit address so Quartus infers block RAM
             always_ff @(posedge clk) begin
-                if (pre) pq[gk] <= ram[pa];
+                pq[gk] <= ram[pa];
                 if (pwe[gk]) ram[pwa] <= pwd;
             end
         end
@@ -219,7 +219,11 @@ module swp30_meg (
     logic [8:0]  skip_to;
     logic [15:0] tr [8];
     logic [15:0] tval [2];
-    logic [31:0] seed;
+    logic [31:0] seed, seed1, seed2;   // the seed and the next two (rand_next applied once, twice)
+    // rand_next applied twice: A^2 s + c (A + 1)
+    function automatic logic [31:0] rand_next2(input logic [31:0] s);
+        return (32'd1664525 * 32'd1664525) * s + (32'd1013904223 * 32'd1664525 + 32'd1013904223);
+    endfunction
     logic [31:0] ram_index, ram_index2, ram_write;
     // a read in flight: its sequence number, or its data once back
     typedef struct packed { logic act; logic pend; logic [7:0] seq; logic [31:0] data; } rd_t;
@@ -380,11 +384,12 @@ module swp30_meg (
     logic [31:0] ri_n, ri2_n, rw_n;
     rd_t         rr_n;
     logic [31:0] dmv, drv, seed_n;
+    logic [1:0]  ndraw;              // draws this step (0-2): the seed after is seed, seed1 or seed2
     logic        dme, dre;
     always_comb begin
         logic [1:0] k3;
         logic       k2;
-        logic [31:0] sd, off, mask, base;
+        logic [31:0] off, mask, base;
         logic signed [47:0] q;
         logic [31:0] rvv;
         off = 0; mask = 0; base = 0; q = 0; rvv = 0;
@@ -397,7 +402,7 @@ module swp30_meg (
         // a read answered this clock
         if (rv_ack && rr_n.pend && rr_n.seq == rd_back) begin rr_n.pend = 0; rr_n.data = revram_decode(rv_rdata); end
 
-        sd = seed;
+        ndraw = 0;
         dme = 0; dre = 0; dmv = 0; drv = 0;
         s4_stall = 0;
         s4_rv_req = 0; s4_rv_we = 0; s4_rv_addr = 0; s4_rv_wdata = 0;
@@ -407,10 +412,10 @@ module swp30_meg (
                 case (d4.dm_src)
                     3'd0, 3'd1, 3'd2, 3'd3: dmv = lfo_val[pc4[8:4]];
                     3'd4: begin dmv = rr_n.data; if (rr_n.pend) s4_stall = 1; end
-                    3'd5: begin sd = rand_next(sd); rvv = rand_val(sd); dmv = {{8{rvv[23]}}, rvv[23:0]}; end
+                    3'd5: begin ndraw = 1; rvv = rand_val(seed1); dmv = {{8{rvv[23]}}, rvv[23:0]}; end
                     3'd6: begin
                         q = p4;
-                        if (!d4.nonoise) begin sd = rand_next(sd); q = q + 48'(rand_val(sd) & 32'h7e0); end
+                        if (!d4.nonoise) begin ndraw = 1; q = q + 48'(rand_val(seed1) & 32'h7e0); end
                         dmv = pack24(q);
                     end
                     default: dmv = mop4;
@@ -421,7 +426,7 @@ module swp30_meg (
                 if (d4.drr) drv = rop4;
                 else begin
                     q = p4;
-                    if (!d4.nonoise) begin sd = rand_next(sd); q = q + 48'(rand_val(sd) & 32'h7e0); end
+                    if (!d4.nonoise) begin q = q + 48'(rand_val(ndraw == 0 ? seed1 : seed2) & 32'h7e0); ndraw = ndraw + 1; end
                     drv = pack24(q);
                 end
             end
@@ -440,7 +445,7 @@ module swp30_meg (
             end
             if (s4_rv_req && !rv_ready) s4_stall = 1;
         end
-        seed_n = sd;
+        seed_n = ndraw == 0 ? seed : ndraw == 1 ? seed1 : seed2;
     end
     assign adv = !(v4 && s4_stall);
     always_comb begin
@@ -471,11 +476,11 @@ module swp30_meg (
     // RAM ports
     always_comb begin
         // program RAM read address: the fetch, or the register access
-        pre = 1; pa = pcf;
+        pa = pcf;
         if (rs != R_EXEC) begin
             pa = prg_adr;
             if (ra_addr[5:4] == 2'b10 && ra_addr[0] && ra_addr[5:0] <= 6'h2b) pa = const_idx(ra_addr);
-        end else pre = adv;
+        end else if (!adv) pa = pc1;     // a stall: read the step in S1 again
         ore = rs == R_EXEC ? adv : 1'b1;
         oa = rs == R_EXEC ? oi3 : {ra_addr[11:6], ra_addr[0]};
         rre = adv;
@@ -624,7 +629,7 @@ module swp30_meg (
             case (rs)
                 R_IDLE: if (run) begin
                     for (int i = 0; i < 24; i++) lfo_cnt[i] <= (lfo_cnt[i] + 22'(lfo_inc[i]));
-                    seed <= seed_in;
+                    seed <= seed_in; seed1 <= rand_next(seed_in); seed2 <= rand_next2(seed_in);
                     si <= 0; li <= 0; lr <= 0;
                     rs <= R_PRE;
                 end
@@ -701,7 +706,7 @@ module swp30_meg (
                         ram_read <= rr_n;
                         if (memw_act[k2]) memw_act[k2] <= 0;
                         if (memr[k2].act) memr[k2].act <= 0;
-                        seed <= seed_n;
+                        seed <= seed_n; seed1 <= rand_next(seed_n); seed2 <= rand_next2(seed_n);
                         if (dme) begin
                             w5m <= d4.dm; w5mv <= dmv;
                             if (d4.dm >= 6'h20 && d4.dm < 6'h30) mret_r[d4.dm[3:0]] <= dmv;

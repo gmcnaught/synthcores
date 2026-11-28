@@ -21,37 +21,38 @@ TO_SLAVE = (0, 1, 2, 3, 4, 5, 8, 9)
 
 def main():
     log, pre = sys.argv[1], sys.argv[2]
-    out = {"M": open(pre + ".master.txt", "w"), "S": open(pre + ".slave.txt", "w")}
-    exp = open(pre + ".expect.txt", "w")
+    with open(pre + ".master.txt", "w") as om, open(pre + ".slave.txt", "w") as os_, \
+            open(pre + ".expect.txt", "w") as exp, open(log) as f:
+        convert(f, {"M": om, "S": os_}, exp)
+
+
+def convert(f, out, exp):
     meli = {"M": [0] * 16, "S": [0] * 16}
     n_samples = 0
-    with open(log) as f:
-        for line in f:
-            if line.startswith("S "):
-                _, chip, rw, reg, val, smp, _cyc = line.split()
-                if rw == "W":
-                    out[chip].write("%s w %03x %s\n" % (smp, int(reg, 16), val))
-                else:
-                    out[chip].write("%s r %03x\n" % (smp, int(reg, 16)))
-            elif line.startswith("O "):
-                head, slave_melo, master_melo = line.split("|")
-                k = int(head.split()[1])
-                exp.write(line)
-                n_samples = k + 1
-                sm = [int(x) for x in slave_melo.split()]
-                mm = [int(x) for x in master_melo.split()]
-                for i, v in enumerate(sm):
-                    if meli["M"][i] != v:
-                        meli["M"][i] = v
-                        out["M"].write("%d m %d %08x\n" % (k + 1, i, v & 0xffffffff))
-                for i, v in zip(TO_SLAVE, mm):
-                    if meli["S"][i] != v:
-                        meli["S"][i] = v
-                        out["S"].write("%d m %d %08x\n" % (k + 1, i, v & 0xffffffff))
+    for line in f:
+        if line.startswith("S "):
+            _, chip, rw, reg, val, smp, _cyc = line.split()
+            if rw == "W":
+                out[chip].write("%s w %03x %s\n" % (smp, int(reg, 16), val))
+            else:
+                out[chip].write("%s r %03x\n" % (smp, int(reg, 16)))
+        elif line.startswith("O "):
+            head, slave_melo, master_melo = line.split("|")
+            k = int(head.split()[1])
+            exp.write(line)
+            n_samples = k + 1
+            sm = [int(x) for x in slave_melo.split()]
+            mm = [int(x) for x in master_melo.split()]
+            for i, v in enumerate(sm):
+                if meli["M"][i] != v:
+                    meli["M"][i] = v
+                    out["M"].write("%d m %d %08x\n" % (k + 1, i, v & 0xffffffff))
+            for i, v in zip(TO_SLAVE, mm):
+                if meli["S"][i] != v:
+                    meli["S"][i] = v
+                    out["S"].write("%d m %d %08x\n" % (k + 1, i, v & 0xffffffff))
     for c in out:
         out[c].write("%d end\n" % n_samples)
-        out[c].close()
-    exp.close()
     print("%d samples" % n_samples)
 
 
