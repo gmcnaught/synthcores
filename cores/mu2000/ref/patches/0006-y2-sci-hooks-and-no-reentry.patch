@@ -1,0 +1,85 @@
+diff --git a/src/mame/cpu/sh7042.h b/src/mame/cpu/sh7042.h
+index 2e7415c..6dbd4df 100644
+--- a/src/mame/cpu/sh7042.h
++++ b/src/mame/cpu/sh7042.h
+@@ -22,6 +22,10 @@
+ #include "sh_port.h"
+ #include "sh_sci.h"
+ 
++// synthcores MU2000 Y2: the peripheral HDL check sees the SCI transmit lines and receive line changes
++extern void (*g_y2_sci_tx)(int sci, int state);
++extern void (*g_y2_sci_rx)(int sci, int state);
++
+ class sh7042_device : public sh2_device
+ {
+ public:
+@@ -103,7 +107,7 @@ public:
+ 
+ 	void set_internal_interrupt(int level, u32 vector);
+ 
+-	void do_sci_tx(int sci, int state) { m_sci_tx[sci](state); }
++	void do_sci_tx(int sci, int state) { if (g_y2_sci_tx) g_y2_sci_tx(sci, state); m_sci_tx[sci](state); }   // synthcores MU2000 Y2: hook
+ 	void do_sci_clk(int sci, int state) { m_sci_clk[sci](state); }
+ 
+ protected:
+diff --git a/src/mame/cpu/sh_sci.cpp b/src/mame/cpu/sh_sci.cpp
+index b7e88c2..a837e1c 100644
+--- a/src/mame/cpu/sh_sci.cpp
++++ b/src/mame/cpu/sh_sci.cpp
+@@ -20,6 +20,10 @@
+ 
+ DEFINE_DEVICE_TYPE(SH_SCI, sh_sci_device, "sh_sci", "SH Serial Communications Interface")
+ 
++// synthcores MU2000 Y2: the peripheral HDL check (cores/mu2000/ref/sh2_cosim.cpp)
++void (*g_y2_sci_tx)(int, int) = nullptr;
++void (*g_y2_sci_rx)(int, int) = nullptr;
++
+ 
+ // Clocking:
+ //   Async mode:
+@@ -374,6 +378,8 @@ TIMER_CALLBACK_MEMBER(sh_sci_device::sync_tick)
+ 
+ void sh_sci_device::do_rx_w(int state)
+ {
++	if (g_y2_sci_rx)
++		g_y2_sci_rx(m_id, state);   // synthcores MU2000 Y2: before the change, as a register write
+ #if 0
+ 	if(m_cpu->standby()) {
+ 		m_rx_value = state;
+@@ -414,8 +420,14 @@ void sh_sci_device::do_clk_w(int state)
+ 
+ u64 sh_sci_device::internal_update(u64 current_time)
+ {
++	// synthcores MU2000 Y2: not re-entrant. A clock_start/clock_stop inside a tick calls the CPU's
++	// internal_update, which came back here before m_clock_event had moved on: the other direction
++	// ticked twice and the event moved two steps (one baud clock serves both directions).
++	if(m_in_update)
++		return m_clock_event;
+ 	if(!m_clock_event || current_time < m_clock_event)
+ 		return m_clock_event;
++	struct guard { bool &b; guard(bool &x) : b(x) { b = true; } ~guard() { b = false; } } g(m_in_update);
+ 
+ 	if(m_clock_mode == INTERNAL_ASYNC || m_clock_mode == INTERNAL_ASYNC_OUT || m_clock_mode == EXTERNAL_RATE_ASYNC) {
+ 		if(m_clock_state & CLK_TX)
+diff --git a/src/mame/cpu/sh_sci.h b/src/mame/cpu/sh_sci.h
+index a4bb089..f64ef3c 100644
+--- a/src/mame/cpu/sh_sci.h
++++ b/src/mame/cpu/sh_sci.h
+@@ -66,6 +66,9 @@ public:
+ 	void do_clk_w(int state);
+ 
+ 	u64 internal_update(u64 current_time);
++	// synthcores MU2000 Y2: read-only state for the peripheral HDL check's log
++	u64 y2_clock_event() const { return m_clock_event; }
++	int y2_state() const { return m_tx_state | m_rx_state << 4 | m_tx_clock_counter << 8 | m_rx_clock_counter << 12 | m_clock_state << 16 | m_tx_bit << 20 | m_rx_bit << 24; }
+ 
+ protected:
+ 	enum {
+@@ -131,6 +134,7 @@ protected:
+ 
+ 	u8 m_rdr = 0, m_tdr = 0, m_smr = 0, m_scr = 0, m_ssr = 0, m_brr = 0, m_rsr = 0, m_tsr = 0;
+ 	u64 m_clock_event = 0, m_clock_step = 0, m_divider = 0;
++	bool m_in_update = false;   // synthcores MU2000 Y2: internal_update is running (no re-entry)
+ 
+ 	std::string m_last_clock_message;
+ 

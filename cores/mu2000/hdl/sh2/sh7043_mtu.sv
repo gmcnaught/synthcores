@@ -20,7 +20,8 @@ module sh7043_mtu (
     input  logic [15:0] op_wmask,
     output logic [15:0] rdata,
     output logic [5:0]  raise0, raise1, raise3,
-    output logic [47:0] next_event
+    output logic [47:0] next_event,
+    output logic        req          // a channel's write asks for the CPU's internal_update
 );
     logic [7:0]  tstr, tsyr, toer, tocr, tgcr;
     logic [15:0] tcdr, tddr, tcnts, tcbr;
@@ -64,6 +65,7 @@ module sh7043_mtu (
     logic [15:0] rd [3];
     logic [47:0] ev [3];
     logic [5:0]  rs [3];
+    logic [2:0]  rq;
     generate
     for (genvar g = 0; g < 3; g++) begin : ch
         localparam int TG = g == 1 ? 2 : 4;
@@ -79,10 +81,11 @@ module sh7043_mtu (
             .op_kind(tstr_w ? 4'd3 : cu ? 4'd2 : {2'b00, op_kind}),
             .op_at_now, .op_reg(cr[3:0]), .op_wdata, .op_wmask,
             .op_enable(g == 0 ? tstr_n[0] : g == 1 ? tstr_n[1] : tstr_n[6]),
-            .rdata(rd[g]), .raise(rs[g]), .event_time(ev[g])
+            .rdata(rd[g]), .raise(rs[g]), .event_time(ev[g]), .req(rq[g])
         );
     end
     endgenerate
+    assign req = |rq;
     assign raise0 = rs[0];
     assign raise1 = rs[1];
     assign raise3 = rs[2];

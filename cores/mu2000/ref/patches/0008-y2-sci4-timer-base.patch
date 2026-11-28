@@ -1,0 +1,27 @@
+diff --git a/src/mu2000.cpp b/src/mu2000.cpp
+index bc8fa92..09cd26c 100644
+--- a/src/mu2000.cpp
++++ b/src/mu2000.cpp
+@@ -1078,8 +1078,20 @@ void mu2000::build_bus()
+ 	{
+ 		mem_bus::device d;
+ 		d.start = 0xf00000; d.end = 0xf0003f;
+-		d.r8 = [this](offs_t a) { return m_sci4->read8(a - 0xf00000); };
+-		d.w8 = [this](offs_t a, u8 v) { m_sci4->write8(a - 0xf00000, v); };
++		// synthcores MU2000 Y2 (co-simulation builds only): an access starts the SCI4's timers from
++		// the CPU's own cycle, not from the start of the run_cycles chunk, and ends the CPU's
++		// timeslice so a timer set inside the chunk fires at its expiry, not at the chunk's end
++		d.r8 = [this](offs_t a) {
++			if (m_cpu->cosim_active()) m_machine.set_cycles(m_cpu->total_cycles());
++			const u8 v = m_sci4->read8(a - 0xf00000);
++			if (m_cpu->cosim_active()) m_cpu->abort_timeslice();
++			return v;
++		};
++		d.w8 = [this](offs_t a, u8 v) {
++			if (m_cpu->cosim_active()) m_machine.set_cycles(m_cpu->total_cycles());
++			m_sci4->write8(a - 0xf00000, v);
++			if (m_cpu->cosim_active()) m_cpu->abort_timeslice();
++		};
+ 		m_bus.add_device(d);
+ 	}
+ 
