@@ -20,10 +20,10 @@ index a9ea250..e0da78a 100644
  
  ifeq ($(PLATFORM),windows)
 diff --git a/src/mame/cpu/sh2.cpp b/src/mame/cpu/sh2.cpp
-index d897709..00a1825 100644
+index d897709..a5bd69e 100644
 --- a/src/mame/cpu/sh2.cpp
 +++ b/src/mame/cpu/sh2.cpp
-@@ -81,13 +81,29 @@ void sh2_device::device_reset()
+@@ -81,13 +81,30 @@ void sh2_device::device_reset()
  	m_cpu_off = 0;
  	m_internal_irq_vector = 0;
  	m_cache_dirty = true;
@@ -41,6 +41,7 @@ index d897709..00a1825 100644
 +void sh2_device::cosim_shadow_write(offs_t, u32, int) {}
 +void sh2_device::cosim_shadow_step(const void *) {}
 +void sh2_device::cosim_periph_catch_up(u64) {}
++void sh2_device::cosim_periph_compare(const char *) {}
 +#endif
 +
  // S-MU2000: memory_space_config() と create_disassembler() は MAME のデバッガと
@@ -53,7 +54,7 @@ index d897709..00a1825 100644
  	if (offset < 0x40000000)
  		return m_program->read_byte(offset & m_am);
  
-@@ -96,6 +112,8 @@ uint8_t sh2_device::read_byte(offs_t offset)
+@@ -96,6 +113,8 @@ uint8_t sh2_device::read_byte(offs_t offset)
  
  uint16_t sh2_device::read_word(offs_t offset)
  {
@@ -62,7 +63,7 @@ index d897709..00a1825 100644
  	if (offset < 0x40000000)
  		return m_program->read_word(offset & m_am);
  
-@@ -104,6 +122,8 @@ uint16_t sh2_device::read_word(offs_t offset)
+@@ -104,6 +123,8 @@ uint16_t sh2_device::read_word(offs_t offset)
  
  uint32_t sh2_device::read_long(offs_t offset)
  {
@@ -71,7 +72,7 @@ index d897709..00a1825 100644
  	// The cached (0x00000000) and cache-through (0x20000000) windows
  	// end up mirroring each other
  	if (offset < 0x40000000)
-@@ -120,6 +140,11 @@ uint16_t sh2_device::decrypted_read_word(offs_t offset)
+@@ -120,6 +141,11 @@ uint16_t sh2_device::decrypted_read_word(offs_t offset)
  
  void sh2_device::write_byte(offs_t offset, uint8_t data)
  {
@@ -83,7 +84,7 @@ index d897709..00a1825 100644
  	if (offset < 0x40000000)
  	{
  		m_program->write_byte(offset & m_am, data);
-@@ -131,6 +156,11 @@ void sh2_device::write_byte(offs_t offset, uint8_t data)
+@@ -131,6 +157,11 @@ void sh2_device::write_byte(offs_t offset, uint8_t data)
  
  void sh2_device::write_word(offs_t offset, uint16_t data)
  {
@@ -95,7 +96,7 @@ index d897709..00a1825 100644
  	if (offset < 0x40000000)
  	{
  		m_program->write_word(offset & m_am, data);
-@@ -142,6 +172,11 @@ void sh2_device::write_word(offs_t offset, uint16_t data)
+@@ -142,6 +173,11 @@ void sh2_device::write_word(offs_t offset, uint16_t data)
  
  void sh2_device::write_long(offs_t offset, uint32_t data)
  {
@@ -107,7 +108,7 @@ index d897709..00a1825 100644
  	if (offset < 0x40000000)
  	{
  		m_program->write_dword(offset & m_am, data);
-@@ -258,6 +293,12 @@ void sh2_device::execute_run()
+@@ -258,6 +294,12 @@ void sh2_device::execute_run()
  		return;
  	}
  
@@ -121,10 +122,10 @@ index d897709..00a1825 100644
  	do
  	{
 diff --git a/src/mame/cpu/sh2.h b/src/mame/cpu/sh2.h
-index db555fc..28e0b93 100644
+index db555fc..5442d0a 100644
 --- a/src/mame/cpu/sh2.h
 +++ b/src/mame/cpu/sh2.h
-@@ -64,6 +64,26 @@ protected:
+@@ -64,6 +64,29 @@ protected:
  
  	uint32_t m_test_irq = 0;
  	int32_t m_internal_irq_vector = 0;
@@ -142,6 +143,9 @@ index db555fc..28e0b93 100644
 +	void cosim_shadow_step(const void *retire);
 +	// the peripheral HDL check: a catch-up (internal_update) at current_time
 +	void cosim_periph_catch_up(u64 current_time);
++public:
++	void cosim_periph_compare(const char *where);
++protected:
 +public:
 +	void cosim_stats(u64 &cycles, u64 &waits, u64 &ints, u64 &refreshes);
 +	bool cosim_active() const { return m_cosim != nullptr; }
@@ -217,6 +221,63 @@ index b8e926c..0842965 100644
  DECLARE_DEVICE_TYPE(SH_CMT, sh_cmt_device)
  
  #endif // MAME_CPU_SH_SH_CMT_H
+diff --git a/src/mame/cpu/sh_intc.cpp b/src/mame/cpu/sh_intc.cpp
+index b755622..fccee6e 100644
+--- a/src/mame/cpu/sh_intc.cpp
++++ b/src/mame/cpu/sh_intc.cpp
+@@ -13,6 +13,11 @@
+ 
+ #include "sh7042.h"
+ 
++// synthcores MU2000 Y2: the peripheral HDL check sees every raise, IRQ line change and taken
++void (*g_y2_intc_raise)(int) = nullptr;
++void (*g_y2_intc_line)(int, int) = nullptr;
++void (*g_y2_intc_taken)(int) = nullptr;
++
+ DEFINE_DEVICE_TYPE(SH_INTC, sh_intc_device, "sh_intc", "SH interrupt controller")
+ 
+ const u8 sh_intc_device::pribit[0x100] = {
+@@ -61,6 +66,8 @@ void sh_intc_device::device_reset()
+ 
+ void sh_intc_device::interrupt_taken(int irqline, int vector)
+ {
++	if (g_y2_intc_taken)
++		g_y2_intc_taken(vector);
+ 	// Don't clear an external interrupt which is level and still active
+ 	if(vector < 64 || vector >= 72 || BIT(m_icr, 7-(vector & 7)) || !BIT(m_lines, vector & 7))
+ 		m_pending[vector >> 5] &= ~(1 << (vector & 31));
+@@ -94,12 +101,16 @@ void sh_intc_device::update_irq()
+ 
+ void sh_intc_device::internal_interrupt(int vector)
+ {
++	if (g_y2_intc_raise)
++		g_y2_intc_raise(vector);
+ 	m_pending[vector >> 5] |= 1 << (vector & 31);
+ 	update_irq();
+ }
+ 
+ void sh_intc_device::set_input(int inputnum, int state)
+ {
++	if (g_y2_intc_line)
++		g_y2_intc_line(inputnum, state);
+ 	if(int(BIT(m_lines, inputnum)) == state)
+ 		return;
+ 	// S-MU2000: **線の状態を覚える**。覚えていないと、下の 2 つが効かない。
+diff --git a/src/mame/cpu/sh_intc.h b/src/mame/cpu/sh_intc.h
+index f75334f..02f166f 100644
+--- a/src/mame/cpu/sh_intc.h
++++ b/src/mame/cpu/sh_intc.h
+@@ -60,6 +60,10 @@ protected:
+ 	void update_irq();
+ };
+ 
++extern void (*g_y2_intc_raise)(int);
++extern void (*g_y2_intc_line)(int, int);
++extern void (*g_y2_intc_taken)(int);
++
+ DECLARE_DEVICE_TYPE(SH_INTC, sh_intc_device)
+ 
+ #endif // MAME_CPU_SH_SH_INTC_H
 diff --git a/src/y0trace.cpp b/src/y0trace.cpp
 index 7051b04..8e3bfa9 100644
 --- a/src/y0trace.cpp

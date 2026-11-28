@@ -51,7 +51,7 @@ if [ "${MU2000_NO_COSIM:-0}" != 1 ] && command -v verilator >/dev/null; then
     verilator --cc --build -j "$jobs" -O3 --x-assign fast --x-initial fast \
         -Wno-fatal -Wno-lint -Wno-style -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-UNOPTFLAT \
         --top-module sh7043_periph_cosim -Mdir "$vp" \
-        "$core/hdl/sh2/sh7043_cmt.sv" "$core/sim/sh7043_periph_cosim.sv" > "$vp.log" 2>&1 || { cat "$vp.log" >&2; exit 1; }
+        "$core"/hdl/sh2/sh7043_*.sv "$core/sim/sh7043_periph_cosim.sv" > "$vp.log" 2>&1 || { cat "$vp.log" >&2; exit 1; }
     rm -f "$dst/build-cosim/render" "$dst/build-cosim/y0trace"   # relink with the new libraries
     make -C "$dst" -j"$jobs" BUILD=build-cosim SMU_COSIM_DIR="$v" SMU_PERIPH_DIR="$vp" build-cosim/render build-cosim/y0trace >&2
 fi

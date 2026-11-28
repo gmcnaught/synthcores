@@ -9,13 +9,13 @@
 #      (MU2000_COSIM_CHECK=1: S-MU2000's interpreter shadows the core, fed the core's read values,
 #      and compares writes and R0-R15/PR/SR/GBR/VBR after every retired instruction) finds no
 #      mismatch;
-#   2. the peripheral HDL (hdl/sh2, so far the CMT) beside S-MU2000's peripherals
+#   2. the peripheral HDL (hdl/sh2: CMT, INTC, MTU ch 0/1/3) beside S-MU2000's peripherals
 #      (MU2000_COSIM_PERIPH=1) on N random programs that drive them (tools/sh7043_periph_prog.py,
 #      1,500 operations each, 2 M cycles): every read value and interrupt raise equal;
 #   3. --firmware, with MU2000_ROM_DIR: the v2.01 firmware boots under the co-simulation to MIDI
 #      reception and plays S-MU2000's `piano` case for 1 s under the lockstep check and the
 #      peripheral HDL check (MU2000_COSIM_PERIPH=1: hdl/sh2 beside S-MU2000's peripherals; so far
-#      the CMT) (about 4 minutes): no mismatch; prints the boot time and the counters.
+#      CMT, INTC, MTU) (about 4 minutes): no mismatch; prints the boot time and the counters.
 #   y2_check.sh [N] [--firmware]       N generated programs (default 40, seeds 100..)
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
