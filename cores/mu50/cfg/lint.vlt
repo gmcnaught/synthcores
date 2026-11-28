@@ -94,3 +94,5 @@ lint_off -rule UNUSEDSIGNAL -file "*mister/MU50.sv" -match "Signal is not used: 
 // buttons, drawn by their LED (MAME's mu50.lay), and O2 bit 3 is not a key
 lint_off -rule UNUSEDPARAM -file "*hdl/panel/mu50_panel.svh"
 lint_off -rule UNUSEDSIGNAL -file "*hdl/mu50_lcd_video.sv" -match "Bits of signal are not used: 'keys'[11:10,6:5,1:0]"
+// swp00 mix: the products' bits 55:24 are the result, as with the shared multiplier
+lint_off -rule UNUSEDSIGNAL -file "*hdl/swp00/swp00.sv" -match "Bits of signal are not used: 'pp'[65:56,23:0]"

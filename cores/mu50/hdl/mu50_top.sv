@@ -108,6 +108,7 @@ module mu50_top #(
     logic [18:1]   rom_addr;
     logic [15:0]   rom_data;
     logic [21:0]   wv_addr;
+    logic [4:0]    wv_line;
     logic [31:0]   wv_data, dm_wdata, dm_rdata;
     logic [18:0]   dm_addr;
 
@@ -117,7 +118,7 @@ module mu50_top #(
         .ld_addr(ioctl_addr[22:0]), .ld_data(ioctl_dout), .ld_wait(ioctl_wait),
         .ld_done, .ready(mem_ready), .cg_we, .cg_addr, .cg_data,
         .rom_req, .rom_addr, .rom_ack, .rom_data,
-        .wv_req, .wv_addr, .wv_ack, .wv_data,
+        .wv_req, .wv_addr, .wv_line, .wv_ack, .wv_data,
         .dm_req, .dm_we, .dm_addr, .dm_wdata, .dm_ack, .dm_rdata,
         .DDRAM_BUSY, .DDRAM_BURSTCNT, .DDRAM_ADDR, .DDRAM_DOUT, .DDRAM_DOUT_READY, .DDRAM_RD,
         .DDRAM_DIN, .DDRAM_BE, .DDRAM_WE
@@ -268,7 +269,7 @@ module mu50_top #(
     mu50_board #(.TW(TW)) board (
         .clk, .rst(core_rst),
         .rom_req, .rom_addr, .rom_ack, .rom_data,
-        .wv_req, .wv_addr, .wv_ack, .wv_data,
+        .wv_req, .wv_addr, .wv_line, .wv_ack, .wv_data,
         .dm_req, .dm_we, .dm_addr, .dm_wdata, .dm_ack, .dm_rdata,
         .smp_valid, .smp_l, .smp_r,
         .pre_req, .pre_time, .pre_ack,

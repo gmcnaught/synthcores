@@ -12,7 +12,9 @@
 //      crosses them. A pin change MAME made between timeslices at machine time T, with the CPU
 //      stopped at position P (inj_pos, inj_time): MAME ends the timeslice at the first access
 //      ending at or after T without servicing the events that access crossed, so events before T
-//      are serviced first, then the pin change (pre_req with pre_time = t), then the rest.
+//      are serviced first, then the pin change (pre_req with pre_time = t), then the rest. A pin
+//      change whose time the CPU passed in internal operations (no bus step crossed it) gets an
+//      event pass up to just before it first (B_GAP), then goes in before the next step.
 // SLEEP's eat-all-cycles jumps to the next peripheral event (MAME: icount = bcount), or by 2
 // states when none is pending.
 
@@ -79,9 +81,9 @@ module h8h_sys #(
                            OP_W16 = 3'd5, OP_EAT = 3'd7;
 
     logic        bus_req, bus_ack;
-    logic [2:0]  bus_kind;
-    logic [23:0] bus_addr;
-    logic [15:0] bus_wdata, bus_rdata;
+    logic [2:0]  bus_kind, c_kind;
+    logic [23:0] bus_addr, c_addr;
+    logic [15:0] bus_wdata, c_wdata, bus_rdata;
     logic [63:0] op_time, eat_to;
     logic [7:0]  irq_vector, irq_level, cpu_ccr;
     logic [1:0]  irq_filter;
@@ -91,7 +93,7 @@ module h8h_sys #(
 
     h8h_core #(.DEBT(1'b0)) cpu (
         .clk, .rst, .ce(1'b1),
-        .bus_req, .bus_kind, .bus_addr, .bus_wdata, .bus_ack, .bus_rdata,
+        .bus_req, .bus_kind(c_kind), .bus_addr(c_addr), .bus_wdata(c_wdata), .bus_ack, .bus_rdata,
         .irq_vector, .irq_level, .syscr_ue, .standby_pending(1'b0),
         .irq_filter, .irq_filter_we, .irq_taken, .irq_taken_vector,
         .standby(standby), .illegal,
@@ -134,7 +136,7 @@ module h8h_sys #(
     end
 
     // ---- sequencer
-    typedef enum logic [2:0] { B_IDLE, B_PRE, B_ACC, B_PROC, B_INJ, B_PROC2, B_ACK } b_t;
+    typedef enum logic [2:0] { B_IDLE, B_PRE, B_ACC, B_PROC, B_INJ, B_PROC2, B_ACK, B_GAP } b_t;
     b_t b;
     logic [15:0] data;
     wire is_reg = bus_addr >= 24'hffff10;
@@ -143,14 +145,18 @@ module h8h_sys #(
     wire is_word = bus_kind == OP_R16 || bus_kind == OP_W16 || bus_kind == OP_F16;
 
     // pre: offered in B_IDLE already (a board that answers at once costs no clock)
-    assign pre_req = (b == B_IDLE && bus_req) || b == B_PRE || b == B_INJ;
+    // a pin change at a time the CPU passed in internal operations (no bus step crossed it, e.g.
+    // MULXS's 20 states) waits for an event pass up to just before it (B_GAP): MAME's SCI ticks
+    // run at their own times (its sync timer), so they come before the pin change
+    wire gap = inj_pending && inj_pos <= vtime[TW-1:0] && inj_time <= vtime[TW-1:0];
+    assign pre_req = (b == B_IDLE && bus_req && !gap) || b == B_PRE || b == B_INJ;
     assign pre_time = b == B_INJ ? t_end : vtime[TW-1:0];
     // events before a pin change that lands at the end of this access go first
     wire inj_here = inj_pending && inj_pos <= t_end && inj_time <= t_end;
     logic [TW-1:0] plim;
     // no event due, no pin change here, the peripherals idle: the access needs no event pass
     wire fast = (next_event == '0 || next_event > t_end) && !inj_here && per_idle;
-    assign plim = (b == B_PROC && inj_here) ? inj_time - TW'(1) : t_end;
+    assign plim = ((b == B_PROC && inj_here) || b == B_GAP) ? inj_time - TW'(1) : t_end;
     assign ext_req = b == B_ACC && !is_reg && !is_iram && bus_kind != OP_EAT;
     assign ext_we = is_w;
     assign ext_word = is_word;
@@ -163,7 +169,7 @@ module h8h_sys #(
     assign eat_to = {{(64-TW){1'b0}}, t_end};
 
     assign acc_req = b == B_ACC && is_reg;
-    assign proc_req = b == B_PROC || b == B_PROC2;
+    assign proc_req = b == B_PROC || b == B_PROC2 || b == B_GAP;
 
     always_ff @(posedge clk) begin
         bl_stb <= 1'b0;
@@ -172,10 +178,14 @@ module h8h_sys #(
             b <= B_IDLE;
             iram_ph <= 1'b0;
         end else case (b)
-            B_IDLE, B_PRE: if (b == B_PRE || bus_req) begin
+            B_IDLE, B_PRE: if (b == B_IDLE && bus_req && gap) b <= B_GAP;
+            else if (b == B_PRE || bus_req) begin
               if (!pre_ack) b <= B_PRE;
               else begin
-                if (bus_kind == OP_EAT) begin
+                // the operation, registered for the access (the core holds it until bus_ack): cuts
+                // the core's state decode off the peripheral registers' write paths
+                bus_kind <= c_kind; bus_addr <= c_addr; bus_wdata <= c_wdata;
+                if (c_kind == OP_EAT) begin
                     t_end <= (next_event != '0 && next_event > vtime[TW-1:0]) ? next_event
                                                                               : vtime[TW-1:0] + TW'(2);
                     b <= B_PROC;
@@ -238,6 +248,7 @@ module h8h_sys #(
                 bl_time <= t_end;
             end
             B_ACK: b <= B_IDLE;
+            B_GAP: if (proc_done) b <= B_PRE;   // then the board puts the pin change in
             default: b <= B_IDLE;
         endcase
     end

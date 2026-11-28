@@ -39,11 +39,12 @@ int main(int argc, char **argv) {
     std::string dir = std::string(argv[1]) + "/mu50/";
     const uint64_t want = strtoull(argv[2], nullptr, 0);
     FILE *raw = fopen(argv[3], "wb");
-    std::string bios = "xr174c0.ic7", rxfn, trfn, lcdfn;
+    std::string bios = "xr174c0.ic7", rxfn, trfn, lcdfn, swpfn;
     for (int i = 4; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--rx")) rxfn = argv[i + 1];
         else if (!strcmp(argv[i], "--trace")) trfn = argv[i + 1];
         else if (!strcmp(argv[i], "--lcd")) lcdfn = argv[i + 1];
+        else if (!strcmp(argv[i], "--swplog")) swpfn = argv[i + 1];
         else if (!strcmp(argv[i], "--bios")) {
             std::string b = argv[i + 1];
             bios = b == "v104" ? "yamaha_mu50.bin" : b == "v102" ? "xq332e0.bin" : "xr174c0.ic7";
@@ -66,6 +67,8 @@ int main(int argc, char **argv) {
         fclose(g);
     }
     FILE *tr = trfn.empty() ? nullptr : fopen(trfn.c_str(), "w");
+    // --swplog: the CPU's SWP00 writes, "<state> <address> <data> <mask>" (MU_SND_LOG's fields)
+    FILE *sw = swpfn.empty() ? nullptr : fopen(swpfn.c_str(), "w");
 
     Verilated::commandArgs(argc, argv);
     auto *c = new Vmu50_board;
@@ -139,6 +142,12 @@ int main(int argc, char **argv) {
                     c->bl_kind == 4 ? 2 : 4, c->bl_kind == 4 ? c->bl_data & 0xff : c->bl_data,
                     (unsigned long long)c->bl_time);
         if (c->bl_stb && c->bl_kind == 4 && c->bl_addr == 0xffffbb) tdr.push_back(c->bl_data & 0xff);
+        if (sw && c->bl_stb && (c->bl_kind == 4 || c->bl_kind == 5) && c->bl_addr >= 0x400000 && c->bl_addr < 0x400800) {
+            uint32_t ad = c->bl_addr, d = c->bl_data, m;
+            if (c->bl_kind == 5) m = 0xffff;
+            else { m = (ad & 1) ? 0x00ff : 0xff00; d = (ad & 1) ? (d & 0xff) : ((d & 0xff) << 8); }
+            fprintf(sw, "%llu %03X %04X %04X\n", (unsigned long long)c->bl_time, ad & 0x7fe, d, m);
+        }
         {
             int txd = c->midi_tx;
             uint64_t vt = c->vtime;
@@ -164,6 +173,7 @@ int main(int argc, char **argv) {
     }
     fclose(raw);
     if (tr) fclose(tr);
+    if (sw) fclose(sw);
     if (!lcdfn.empty()) {
         FILE *o = fopen(lcdfn.c_str(), "w");
         for (int line = 0; line < 2; line++) {
