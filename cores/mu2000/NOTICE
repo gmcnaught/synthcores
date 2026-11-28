@@ -1,0 +1,92 @@
+Yamaha MU2000 core
+Copyright (c) 2026 The synthcores contributors
+
+Yamaha and MU2000 are trademarks of Yamaha Corporation. This project is
+independent and is not affiliated with, endorsed by or supported by Yamaha.
+
+This directory contains:
+
+  * The core's own files, under the GNU General Public License version 2 or
+    (at your option) any later version (LICENSE), as the MiSTer Saturn core
+    whose SH-2 CPU (modules/srg320-sh) this core uses.
+
+  * Work derived from S-MU2000 (https://github.com/tarboh/S-MU2000), which is
+    itself derived from MAME (https://www.mamedev.org/); both BSD-3-Clause.
+    The HDL and its generated tables are written or generated from these
+    sources, at S-MU2000 commit 317b8fe4744a5b6e66733bbebe146084bf3186a6:
+      - src/mame/sound/swp30.cpp, swp30.h: Olivier Galibert (MAME), with
+        S-MU2000's changes by tarboh
+      - src/compat/mamecompat.h: tarboh
+    The core's GPL terms apply to that work together with the BSD-3-Clause
+    notices below, which must be kept with it. The authors' names are given
+    as credit only; they do not endorse this core.
+
+  * Files that remain BSD-3-Clause:
+      - ref/swp30/: S-MU2000's swp30.cpp/.h and mamecompat.h, copied by
+        tools/swp30_ref_extract.py with the parts that need the rest of
+        S-MU2000 cut (C++ effects mode, save states, MEG JIT) and bench
+        counters added; the reference model of the SWP30 bench.
+
+It does not contain the MU2000's program ROM, its wave ROM or the SWP30's
+sine table.
+
+----------------------------------------------------------------------------
+S-MU2000: BSD-3-Clause
+
+Copyright (c) 2026, tarboh
+Portions Copyright (c) MAME contributors
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+----------------------------------------------------------------------------
+MAME: BSD-3-Clause
+
+Copyright (c) Olivier Galibert and the other MAME contributors
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
