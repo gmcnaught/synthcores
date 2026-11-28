@@ -1,0 +1,115 @@
+diff --git a/Makefile b/Makefile
+index a9ea250..0447b18 100644
+--- a/Makefile
++++ b/Makefile
+@@ -333,6 +333,15 @@ SRCS := \
+ 	src/mame/cpu/sh_port.cpp \
+ 	src/mame/cpu/sh_sci.cpp
+ 
++# synthcores MU2000 Y2: SMU_COSIM_DIR=<verilated sh2_cosim> builds srg320's SH_core into the reference
++# (src/sh2_cosim.cpp; MU2000_COSIM=1 selects it at run time). Use its own BUILD directory.
++ifdef SMU_COSIM_DIR
++VERILATOR_ROOT ?= $(shell verilator --getenv VERILATOR_ROOT)
++SRCS += src/sh2_cosim.cpp
++CXXFLAGS += -DSMU_COSIM=1 -I$(SMU_COSIM_DIR) -I$(VERILATOR_ROOT)/include -I$(VERILATOR_ROOT)/include/vltstd
++LDFLAGS += $(SMU_COSIM_DIR)/libVsh2_cosim.a $(SMU_COSIM_DIR)/libverilated.a -pthread
++endif
++
+ OBJS := $(SRCS:%.cpp=$(BUILD)/%.o)
+ 
+ ifeq ($(PLATFORM),windows)
+diff --git a/src/mame/cpu/sh2.cpp b/src/mame/cpu/sh2.cpp
+index d897709..0a6a9fe 100644
+--- a/src/mame/cpu/sh2.cpp
++++ b/src/mame/cpu/sh2.cpp
+@@ -81,8 +81,18 @@ void sh2_device::device_reset()
+ 	m_cpu_off = 0;
+ 	m_internal_irq_vector = 0;
+ 	m_cache_dirty = true;
++	if (cosim_enabled())
++		cosim_reset();
+ }
+ 
++#ifndef SMU_COSIM
++// synthcores MU2000 Y2: without SMU_COSIM the co-simulation is not built
++bool sh2_device::cosim_enabled() { return false; }
++void sh2_device::cosim_reset() {}
++void sh2_device::cosim_run() {}
++void sh2_device::cosim_stats(u64 &cycles, u64 &waits, u64 &ints, u64 &refreshes) { cycles = waits = ints = refreshes = 0; }
++#endif
++
+ // S-MU2000: memory_space_config() と create_disassembler() は MAME のデバッガと
+ // メモリ機構のためのもの。どちらも持たないので削除した。
+ 
+@@ -258,6 +268,12 @@ void sh2_device::execute_run()
+ 		return;
+ 	}
+ 
++	if (m_cosim)
++	{
++		cosim_run();
++		return;
++	}
++
+ 	const bool use_jit = jit_enabled();
+ 	do
+ 	{
+diff --git a/src/mame/cpu/sh2.h b/src/mame/cpu/sh2.h
+index db555fc..07b2254 100644
+--- a/src/mame/cpu/sh2.h
++++ b/src/mame/cpu/sh2.h
+@@ -64,6 +64,19 @@ protected:
+ 
+ 	uint32_t m_test_irq = 0;
+ 	int32_t m_internal_irq_vector = 0;
++
++	// synthcores MU2000 Y2: srg320's SH_core in place of the interpreter (MU2000_COSIM=1, in a tree
++	// built with SMU_COSIM; cores/mu2000/ref/sh2_cosim.cpp)
++	void *m_cosim = nullptr;
++	static bool cosim_enabled();
++	void cosim_reset();
++	void cosim_run();
++public:
++	void cosim_stats(u64 &cycles, u64 &waits, u64 &ints, u64 &refreshes);
++	bool cosim_active() const { return m_cosim != nullptr; }
++protected:
++	virtual class sh_bsc_device *cosim_bsc() { return nullptr; }
++	virtual void cosim_interrupt_taken(int vector) {}
+ 	int8_t m_nmi_line_state = 0;
+ 
+ private:
+diff --git a/src/mame/cpu/sh7042.h b/src/mame/cpu/sh7042.h
+index f5bfa6b..2e7415c 100644
+--- a/src/mame/cpu/sh7042.h
++++ b/src/mame/cpu/sh7042.h
+@@ -133,6 +133,9 @@ protected:
+ 	virtual void device_start() override ATTR_COLD;
+ 	virtual void device_reset() override ATTR_COLD;
+ 	virtual void sh2_exception_internal(const char *message, int irqline, int vector) override;
++	// synthcores MU2000 Y2: the co-simulated core's bus timing and interrupt acknowledge
++	virtual class sh_bsc_device *cosim_bsc() override { return m_bsc.target(); }
++	virtual void cosim_interrupt_taken(int vector) override { m_intc->interrupt_taken(0, vector); }
+ 
+ 
+ private:
+diff --git a/src/y0trace.cpp b/src/y0trace.cpp
+index 7051b04..8e3bfa9 100644
+--- a/src/y0trace.cpp
++++ b/src/y0trace.cpp
+@@ -167,6 +167,16 @@ int main(int argc, char **argv)
+ 		std::fprintf(c.out, "W %llu %d %08x %0*x\n", (unsigned long long)cpu.total_cycles(), size,
+ 		             u32(a) & ~u32(size - 1), size * 2, v & mask);
+ 	};
++	// synthcores MU2000 Y2: with MU2000_COSIM=1 (a build-cosim tree) srg320's core runs the image;
++	// there is no retire hook, so it runs MU2000_COSIM_CYCLES cycles (default 100000) and prints
++	// the writes (W lines, cycle = the core's cycle of the write)
++	if (cpu.cosim_active()) {
++		const char *e = std::getenv("MU2000_COSIM_CYCLES");
++		const u64 cycles = e && *e ? std::strtoull(e, nullptr, 0) : 100000;
++		for (u64 k = 0; k < cycles; k++)
++			mu.run_cycles(1);
++		return 0;
++	}
+ 	// with --pipe the reference runs ahead of the model; it stops when the model retires the
+ 	// stop PC (max still counts the reference's instructions, plus room for the run-ahead)
+ 	while (c.count < max + (c.pipe ? 16 : 0) && !c.stop)

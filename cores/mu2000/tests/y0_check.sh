@@ -16,7 +16,8 @@ core="$(cd "$here/.." && pwd)"
 update=0; [ "${1:-}" = --update ] && update=1
 sha() { if command -v sha256sum >/dev/null; then sha256sum | cut -c1-64; else shasum -a 256 | cut -c1-64; fi; }
 ref="$("$core/ref/build.sh")"
-bin="$(dirname "$(ls "$ref"/build*/y0trace | head -1)")"
+bin=""   # the interpreter build (build/ or build-linux/ ...), not build-cosim/
+for d in "$ref"/build*; do [ "$d" != "$ref/build-cosim" ] && [ -x "$d/y0trace" ] && { bin="$d"; break; }; done
 work="$core/out/y0"; mkdir -p "$work"
 exp="$here/y0/expected.txt"
 fail=0; new=()

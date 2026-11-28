@@ -216,6 +216,96 @@ Y1 and Y3 run in parallel, as U1 and U3 did for the MU50: they share nothing but
   peripherals and the SWP30 sample boundary) from the model instead of `sh.cpp`'s counts, which
   changes S-MU2000's own hashes (Y2/Y4).
 
+### Y2: what the firmware uses, and what srg320's SH7034 gives [OBS]
+
+**Firmware use** (`MU2000_Y2_IOLOG`, patch 0003: every CPU access to 800000-FFFFFF and FFFF8000-FFFF9FFF
+summed by address, size and direction; S-MU2000's `dense` case, 8 s boot + 6 s, interpreter):
+
+| Unit | Registers the v2.01 firmware touches | Use |
+|---|---|---|
+| BSC | BCR1 `2006`, BCR2 `400C`, WCR1 `2322`, DCR `C534`, RTCSR `0006`, RTCNT `0`, RTCOR `00D2` (each written at boot only) | CS3 8-bit, CS1/CS2 16-bit, CS0 32-bit (mode pins); waits CS0 2, CS1 2, CS2 3, CS3 2; CS assert extension on CS2 and CS3; 1 idle cycle after CS3; DRAM 16-bit, page mode with RAS down, 3-cycle column reads and writes, RCD 2, TPC 2.5, 9-bit multiplex; CBR refresh every 211 × φ/2 = 422 cycles |
+| INTC | IPRA `DDCC`, IPRD `1010`, IPRE `0010`, IPRF `00DD`, IPRG `0001`, others 0; ICR 0 | IRQ0 (SCI4 lines 0/1) and IRQ1 (SCI4 line 3) at 13; IRQ2/IRQ3 (USB M37640) at 12; MTU0 TGI, MTU1 TGI, MTU3 TGI at 1; SCI0 and SCI1 at 13; CMT1 at 1 |
+| MTU | TSTR (0/2/3: channels 0 and 1 only run), ch0 TCR/TIER/TSR/TGRA (TGRA rewritten in every interrupt: a moving compare), ch1 TCR `50`/TIOR `30`/TGRA, ch3 TCR/TIER/TGRA (set up, never started) | ch0 the periodic interrupt; ch1 counts external input (the dial?) |
+| CMT | CMSTR, CMCSR0 (read 24 M times: busy-waits on CMF), CMCNT0, CMCOR0 `0DAB`, CMCSR1, CMCOR1 `1` | CMT0 polled as a delay timer; CMT1 interrupt |
+| SCI0, SCI1 | SMR 0, BRR `1B` (31,250 baud at 28 MHz), SCR `70`, SSR, RDR; SCI1 is never polled after setup | MIDI IN A/B receive interrupts; TDR never written in this run (MIDI OUT not exercised by `dense`) |
+| A/D (die A: two mid-speed units, `SH_ADC_MS`) | ADCSR (byte and word), data registers FFFF8400, 8404, 8406, 8408, 840C | AN0/AN2 input levels, AN4 USB host select, AN6 battery; S-MU2000 `doc/upstream.md` #28 fixed SCAN mode in this unit: the HDL follows S-MU2000's version |
+| Ports / PFC | port A DR/IOR (reads: SmartMedia lines, dial phases PA16/PA17), port E DR/IOR (the LCD bus: 317 K byte RMWs), PFC PACRH/PACRL/PBCR/PECR | |
+| Cache | CCR (FFFF8740) written 0 twice | cache off: every instruction fetch goes to CS0 with its waits |
+| Not touched | DMAC, DTC, WDT, UBC, POE, MTU ch2/ch4, ISR | not built |
+
+Board devices touched: C80000 (LED latch 1, key rows, 1,476 reads), E00000 (LED latch 2), D80000 (contrast),
+E80000 (DIT2 digital out: 464 writes), D00000 (SmartMedia control, 3 writes), F00000-F00020 (SCI4: setup, then
+F00018-F0001A polled about 3,000 times), 809FF2/809FF4 (`FFFF` written twice each: inside CS2 but
+outside both SWP30 windows, ignored by S-MU2000), the SWP30 windows. **IRQ2 from the USB chip must keep
+coming even with no USB:** S-MU2000 raises it every `USB_BYTE_CYCLES` because the firmware sends one
+byte per IRQ2 and hangs at 0x437A0 when its USB transmit ring is full (`mu2000.cpp`, `usb_step`).
+
+**srg320's SH7034 units against the SH7043** (`modules/srg320-sh/SH7034/`, Saturn's CD-block CPU):
+
+| SH7043 unit | srg320 | Verdict |
+|---|---|---|
+| SCI0/1 | `SCI.sv` (SMR, BRR, SCR, TDR, SSR, RDR, same layout and bits; bit-level TXD/RXD, baud from CLK4/16/64 enables) | adapt: the register window is fixed at 5FFFEC0 + 8N inside the module (a local copy with a base parameter), and its baud phase (a free-running prescaler) must equal the reference's |
+| INTC | `INTC.sv` (IPRA-E, ICR, the SH7034's vector table) | adapt: IPRA-H, the SH7043 sources and vectors (manual table 6.3), ISR |
+| MTU (5 ch, TGRA-D, TSYR, buffer modes) | `ITU.sv` (the SH7034 ITU: GRA/GRB, different registers) | write (channels 0, 1, 3 only), in the ITU's style |
+| CMT | none | write |
+| A/D (die A, 2 × 4 ch, SCAN) | none | write |
+| BSC (32/16/8-bit areas, CS extension, idle cycles, DRAM page mode with RAS down, CBR refresh) | `BSC.sv` (Saturn's 16-bit-only SH7034 bus; 8-bit paths commented out) | write: the T1/Tw/T2 state machine on CE edges is the pattern |
+| PFC, ports A and E | `PFC.sv` (SH7034 PA/PB/PC registers) | write (plain registers; the firmware's reads are board inputs) |
+| DMAC, WDT, UBC | `DMAC.sv`, `WDT.sv`, `UBC.sv` | not needed (the firmware never touches them) |
+
+**Bus timing from the manual** (Renesas REJ09B0044-0600O, SH7040-SH7045 Group Hardware Manual
+Rev. 6.00, section 10): ordinary space is 2 states (T1, T2) plus WCR1 waits; CS assert extension adds
+Th before and Tf after; IWn idle cycles follow a CSn read when the next access is to another area or
+is a write; a long access to a narrower bus is several bus cycles that are not released; on-chip
+peripherals take 2 cycles (SCI, MTU, INTC, PFC, ports, CMT, A/D) or 3 (UBC, WDT, DMAC, DTC, cache)
+(table 10.6); DRAM: Tp (+Tpw with TPC = 1), Tr (+Trw with RCD = 1), Tc1, Tcw per DWR/DWW, Tc2; in
+page mode with RAS down a same-row access is Tc1/Tcw/Tc2 only, even after an access to another area;
+CBR refresh takes the bus (TRp, TRr1, TRr2, TRc, TRc). With the firmware's settings that is: CS0 32-bit
+instruction fetch 4 cycles (2 instructions); CS1 work RAM 4 cycles a word, 8 a long; CS2 (SWP30) 7 a
+word (2 + 3 + Th + Tf), plus S-MU2000's 440-cycle stall on master writes; CS3 6 a byte (2 + 2 + Th + Tf)
+then 1 idle after a read; DRAM 3 cycles on a row hit, 7 on a miss.
+
+**Reference timing: co-simulation instead of a C++ pipeline model (Y2 decision).** The Y1 model
+runs behind S-MU2000's interpreter (it needs the next instructions' PCs for branch targets), and the
+interpreter executes a whole instruction at once. So the model cannot give the cycle of each peripheral
+read inside an instruction, or the instruction at which the core accepts an interrupt, without
+suspending the interpreter mid-instruction. Instead the reference runs srg320's core itself:
+`sim/sh2_cosim.sv` (SH_core + SH7604_MULT, Verilated) replaces S-MU2000's interpreter when
+`MU2000_COSIM=1` (`ref/sh2_cosim.cpp`, patch 0004, built by `ref/build.sh` into `build-cosim/`). One
+loop step is one CPU cycle; a bus request is held for its cost from the bus-timing model below and the
+device is read or written on the cycle it completes; S-MU2000's INTC gives the request (level above the
+core's mask, as srg320's SH7034 INTC does) and is told when the core's vector-read step reaches MA
+(INT_ACK). So S-MU2000's peripherals, its 440-cycle SWP30 stall and the SWP30 sample boundary all run on
+the core's own cycles, and the peripheral HDL of Y2 is gated against S-MU2000's C++ peripherals as U2
+was against MAME's for the MU50. The Y1 pipeline model stays as the instruction-level timing check.
+
+**Bus-timing model (`ref/sh2_cosim.cpp`, `bus_timing`)** from the manual's section 10 and the BSC
+registers the firmware writes: on-chip RAM 1 cycle; on-chip peripherals 2 or 3 cycles per bus-width
+access (table 10.6; the SCI is 8-bit, the rest 16-bit); CS0-CS3 `n × (2 + Wn + 2·SWn)` for `n` bus
+cycles of the area's width, plus IW3 idle cycles after a CS3 read when the next external access is to
+another area or is a write; DRAM `Tp(+Tpw) + Tr(+Trw) + column` on a row miss and `column` on a hit
+(page mode, RAS down keeps the row across other areas); CBR refresh every `CKS divisor × (RTCOR + 1)`
+cycles from the last refresh-timer write, `4 + TRAS` cycles that take the external bus and close the
+DRAM row; an access that finds the bus busy (refresh) starts when it is free. Not modelled: the WAIT
+pin (no device drives it in S-MU2000), DMAC and DTC bus cycles (unused), half-cycle RAS/CAS edges
+(TPC = 2.5 counted as 2 cycles: Tp + Tpw).
+
+**Virtual time on the MiSTer (Y5 design note):** virtual time is the count of CE pulses. srg320's
+`EN` freezes the core (every register stage is `EN && CE`) but also switches the register file's read
+port to the debug port, and the register file's second write port is latched on CE regardless of EN
+and written in the next clock only if EN is high (`SH_regfile.sv`): dropping EN right after a CE loses
+that write. So FPGA-side latency (a DDR3 cache miss for the program ROM, the wave cache) must not use EN:
+it withholds the next CE pulse (CE at most every other clock, as now), and the peripherals and the
+SWP30's sample counter advance on the same CE. Architectural waits (the bus-timing model) are BUS_WAIT
+cycles, which do count.
+
+**Other findings:** CCR (FFFF8740, the 1 KB cache) is written `0000` twice, its reset value: the cache
+stays off and the 4 KB on-chip RAM is all RAM; S-MU2000 does not map CCR or the cache arrays, so there
+is no difference to record. The DTC (FFFF8700-870B) is never touched and S-MU2000 does not model it.
+The A/D is the die-A pair of mid-speed units (`SH_ADC_MS`, 4 channels each, interrupts 136/137, data at
+FFFF8400-840F, ADCSR FFFF8410/8411), which the firmware reads byte- and word-wide; S-MU2000's SCAN-mode
+fix (`doc/upstream.md` #28) is part of the gate.
+
 ## Open questions
 
 - **Fit (Y3):** whether the SH-2, its peripherals and the SWP30 fit beside the framework on the

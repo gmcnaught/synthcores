@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# MU2000 Y2 reference checks (local: builds the patched S-MU2000 and the co-simulation with
+# ref/build.sh, so needs git, make, a C++20 compiler and Verilator 5):
+#   1. the co-simulation (srg320's SH_core in S-MU2000 with the SH7043 bus-timing model,
+#      MU2000_COSIM=1) writes the same (size, address, data) sequence as the interpreter on the
+#      committed Y0 images and on N generated programs (tools/sh2_randprog.py, --extra 300
+#      --div1-distinct), with the BSC's reset waits (15 per CS access);
+#   2. --firmware, with MU2000_ROM_DIR: the v2.01 firmware boots under the co-simulation to MIDI
+#      reception (S-MU2000's `piano` case, 1 s; about 4.5 minutes) and prints the boot time and
+#      the co-simulation's counters.
+#   y2_check.sh [N] [--firmware]       N generated programs (default 40, seeds 100..)
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+core="$(cd "$here/.." && pwd)"
+n=40; fw=0
+for a in "$@"; do case "$a" in --firmware) fw=1 ;; *) n="$a" ;; esac; done
+ref="$("$core/ref/build.sh")"
+bin=""   # the interpreter build (build/ or build-linux/ ...), not build-cosim/
+for d in "$ref"/build*; do [ "$d" != "$ref/build-cosim" ] && [ -x "$d/y0trace" ] && { bin="$d"; break; }; done
+cbin="$ref/build-cosim"
+[ -x "$cbin/y0trace" ] || { echo "no co-simulation build (Verilator missing?)"; exit 1; }
+work="$core/out/y2check"; mkdir -p "$work"
+fail=0; ok=0
+check() {   # image stop_pc label
+    "$bin/y0trace" "$1" 1000000 --stop-pc "$2" > "$work/i.trace"
+    MU2000_COSIM=1 MU2000_COSIM_CYCLES=400000 "$cbin/y0trace" "$1" 1000000 > "$work/c.trace"
+    if [ "$(grep '^W' "$work/i.trace" | cut -d' ' -f3-)" = "$(grep '^W' "$work/c.trace" | cut -d' ' -f3-)" ] &&
+       [ "$(grep -c '^W' "$work/i.trace")" -gt 0 ]; then
+        ok=$((ok + 1))
+    else
+        echo "$3: the co-simulation's writes differ from the interpreter's"; fail=1
+    fi
+}
+for hex in "$here"/y0/*.hex; do
+    seed="$(basename "$hex" .hex)"
+    python3 -c 'import sys; open(sys.argv[2], "wb").write(bytes.fromhex(open(sys.argv[1]).read()))' "$hex" "$work/$seed.bin"
+    check "$work/$seed.bin" "$(grep "^$seed " "$here/y0/expected.txt" | cut -d' ' -f2)" "image $seed"
+done
+for seed in $(seq 100 $((99 + n))); do
+    stop="$(python3 "$core/tools/sh2_randprog.py" gen "$seed" "$work/g.bin" --extra 300 --div1-distinct)"
+    check "$work/g.bin" "$stop" "seed $seed"
+done
+echo "co-simulation writes identical to the interpreter: $ok programs"
+if [ $fw = 1 ]; then
+    : "${MU2000_ROM_DIR:?set MU2000_ROM_DIR (the S-MU2000 ROM layout)}"
+    python3 "$ref/tools/make_test_midi.py" "$work/midi" > /dev/null
+    MU2000_COSIM=1 MU2000_COSIM_STATS=1 SMU2000_SH2_JIT=0 SMU2000_MEG_JIT=0 \
+        "$cbin/render" "$MU2000_ROM_DIR" "$work/midi/piano.mid" "$work/piano.wav" 1.000 --single > "$work/fw.out" 2>&1
+    grep -E 'Booted|^cosim:' "$work/fw.out" || { echo "firmware did not boot"; fail=1; }
+fi
+if [ $fail = 0 ]; then echo "y2_check: PASS"; else echo "y2_check: FAIL"; exit 1; fi

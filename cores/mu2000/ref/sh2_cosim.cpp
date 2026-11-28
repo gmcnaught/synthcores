@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// MU2000 Y2: S-MU2000's SH-2 replaced by srg320's SH_core (Verilated, cores/mu2000/sim/sh2_cosim.sv)
+// and the SH7043 bus timing (BSC) from the hardware manual. Built into the reference only when
+// SMU_COSIM is defined (cores/mu2000/ref/build.sh, MU2000_COSIM=1); MU2000_COSIM=1 at run time
+// selects it. GPL-2.0-or-later because it links srg320's core; the reference tree built with it
+// is a local test harness and is not distributed.
+//
+// One loop step is one CPU cycle (two clocks, CE on the first). A bus request is held for
+// cost - 1 cycles (the bus-timing model below gives the cost when the request first appears);
+// the device is read or written on the cycle the request completes, so S-MU2000's peripherals,
+// the SWP30 sample boundary and its 440-cycle stall after a master SWP30 write all see the
+// core's own cycles. Interrupts: S-MU2000's INTC gives the best pending level and vector; the
+// request goes to the core when that level is above the core's mask (as srg320's SH7034 INTC
+// does), and the source is taken (sh_intc_device::interrupt_taken) when the core's vector-read
+// step reaches MA (INT_ACK).
+
+#include "emu.h"
+#include "mame/cpu/sh2.h"
+#include "mame/cpu/sh7042.h"
+#include "mame/cpu/sh_bsc.h"
+
+#include "Vsh2_cosim.h"
+#include "Vsh2_cosim___024root.h"
+#include "verilated.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+
+namespace {
+
+// ---- SH7043 bus timing (hardware manual REJ09B0044-0600O, section 10) ----------------------
+// Costs are CPU cycles from the cycle the request appears to the cycle it completes, inclusive
+// (1 = no wait). The external bus is shared by CS0-CS3 and DRAM; refreshes take it too.
+struct bus_timing {
+	sh_bsc_device *bsc = nullptr;
+	u64 bus_free = 0;            // first cycle the external bus is free
+	bool last_cs3_read = false;  // the last external bus cycle was a CS3 read (IW3 idle)
+	bool row_open = false;
+	u32 row = 0;
+	u64 refresh_origin = 0, next_refresh = ~u64(0);
+	u64 n_refresh = 0;
+
+	static int area(u32 a)
+	{
+		if (a >= 0xfffff000u) return 10;                 // on-chip RAM
+		if (a >= 0xffff8000u && a < 0xffff8800u) return 11;  // on-chip peripherals
+		if ((a >> 24) == 0x01) return 4;                 // DRAM (16 MB at 01000000)
+		if (a < 0x01000000u) return int(a >> 22);        // CS0-CS3, 4 MB each
+		return 12;                                       // unused space
+	}
+
+	// on-chip peripheral access cycles (table 10.6): 2 for SCI, MTU, INTC, PFC, ports, CMT, A/D;
+	// 3 for UBC, WDT, DMAC, DTC, cache (and the BSC's own registers, by address range)
+	static int periph_cycles(u32 a)
+	{
+		const u32 o = a & 0xfff;
+		if ((o >= 0x1a0 && o < 0x1c0) || (o >= 0x200 && o < 0x2c0) || (o >= 0x340 && o < 0x360) ||
+		    (o >= 0x380 && o < 0x3d0) || (o >= 0x3d0 && o < 0x3e0) || (o >= 0x3e0 && o < 0x420))
+			return 2;
+		return 3;
+	}
+
+	void timer_reprogrammed(u64 now)
+	{
+		const u16 csr = bsc->rtcsr_r();
+		static const unsigned div[8] = { 0, 2, 8, 32, 128, 512, 2048, 4096 };
+		const unsigned d = div[(csr >> 2) & 7];
+		if (!d || !(csr & 2) || (csr & 1)) { next_refresh = ~u64(0); return; }   // no CBR refresh
+		refresh_origin = now;
+		next_refresh = now + u64(d) * (u64(bsc->rtcor_r()) + 1 - bsc->rtcnt_r());
+	}
+
+	// run the refreshes due by cycle s; returns the first cycle the bus is free at or after s
+	u64 bus_start(u64 s)
+	{
+		const u16 csr = bsc->rtcsr_r();
+		static const unsigned div[8] = { 0, 2, 8, 32, 128, 512, 2048, 4096 };
+		const u64 period = u64(div[(csr >> 2) & 7]) * (u64(bsc->rtcor_r()) + 1);
+		while (next_refresh <= s && period) {
+			const u64 r = std::max(next_refresh, bus_free);
+			const unsigned tras = (bsc->dcr_r() >> 12) & 3;     // TRAS: 2.5..5.5 RAS cycles
+			bus_free = r + 4 + tras;                              // TRp, TRr1..n, TRc, TRc (fig. 10.15)
+			row_open = false;
+			last_cs3_read = false;
+			next_refresh += period;
+			n_refresh++;
+		}
+		return std::max(s, bus_free);
+	}
+
+	// cost of an access of size bytes at a, requested at cycle now
+	unsigned cost(u64 now, u32 a, int size, bool write)
+	{
+		const int ar = area(a);
+		if (ar == 10) return 1;
+		if (ar == 11) {
+			const int width = ((a & 0xfff) >= 0x1a0 && (a & 0xfff) < 0x1c0) ? 1 : 2;   // SCI is 8-bit
+			const int n = size > width ? size / width : 1;
+			return unsigned(n * periph_cycles(a));
+		}
+		if (ar == 12) return 1;
+		const u16 bcr1 = bsc->bcr1_r(), bcr2 = bsc->bcr2_r(), wcr1 = bsc->wcr1_r(), dcr = bsc->dcr_r();
+		u64 s = bus_start(now);
+		unsigned c = 0;
+		if (ar == 4) {
+			// DRAM: Tp (+Tpw with TPC), Tr (+Trw with RCD), Tc1, Tcw per DWR/DWW, Tc2
+			const int width = (dcr & 8) ? 4 : (dcr & 4) ? 2 : 1;
+			const int n = size > width ? size / width : 1;
+			const unsigned col = 2 + ((write ? (dcr >> 10) : (dcr >> 8)) & 3);
+			const unsigned shift = 9 + (dcr & 3);
+			const u32 r = (a & 0xffffff) >> shift;
+			const bool burst = dcr & 0x20, rasd = dcr & 0x10;
+			for (int i = 0; i < n; i++) {
+				const bool hit = burst && row_open && row == r;
+				c += hit ? col : (1 + ((dcr >> 15) & 1)) + (1 + ((dcr >> 14) & 1)) + col;
+				row = r;
+				row_open = burst;   // page mode keeps the row; RAS up closes it after the access
+			}
+			if (burst && !rasd)
+				row_open = false;   // RAS up mode: RAS goes high when DRAM access stops
+			if (last_cs3_read && s < bus_free + ((bcr2 >> 14) & 3))
+				s = bus_free + ((bcr2 >> 14) & 3);
+			last_cs3_read = false;
+		} else {
+			// CS0-CS3: T1, Tw x W, T2, plus Th and Tf with the CS assert extension; a long access to
+			// a narrower bus is several bus cycles that are not released
+			int width;
+			if (ar == 0) width = 4;   // CS0 32-bit (mode pins, on-chip ROM disabled)
+			else if (bcr1 & (0x10 << ar)) width = 4;
+			else width = (bcr1 & (1 << ar)) ? 2 : 1;
+			const int n = size > width ? size / width : 1;
+			const unsigned w = (wcr1 >> (4 * ar)) & 15;
+			const unsigned ext = ((bcr2 >> ar) & 1) ? 2 : 0;
+			c = unsigned(n) * (2 + w + ext);
+			// idle after a CS3 read when this access is to another area or is a write (IW3)
+			if (last_cs3_read && (ar != 3 || write)) {
+				const unsigned iw = (bcr2 >> 14) & 3;
+				if (s < bus_free + iw) s = bus_free + iw;
+			}
+			last_cs3_read = ar == 3 && !write;
+		}
+		bus_free = s + c;
+		return unsigned(s - now) + c;
+	}
+};
+
+struct cosim {
+	VerilatedContext ctx;
+	Vsh2_cosim top{&ctx};
+	bus_timing bt;
+	bool in_access = false;
+	unsigned remaining = 0;
+	u32 key_a = 0; bool key_wr = false, key_id = false; unsigned key_ba = 0;
+	u64 n_int = 0, n_cycles = 0, n_wait = 0;
+	std::FILE *trace = nullptr;
+
+	void clock()
+	{
+		top.ce = 1; top.clk = 1; top.eval(); top.clk = 0; top.eval();
+		top.ce = 0; top.clk = 1; top.eval(); top.clk = 0; top.eval();
+	}
+
+	void reset()
+	{
+		top.clk = 0; top.rst_n = 1; top.res_n = 0; top.ce = 1;
+		top.mem_rdata = 0; top.mem_wait = 0; top.int_lvl = 0; top.int_vec = 0; top.int_req = 0;
+		top.eval();
+		top.rst_n = 0; top.eval();
+		top.rst_n = 1; top.eval();
+		// R0-R15, PR, MACH and MACL 0, as the reference has them after reset (undefined on the chip)
+		for (int r = 0; r < 17; r++) top.rootp->sh2_cosim__DOT__core__DOT__regfile__DOT__GR[r] = 0;
+		top.rootp->sh2_cosim__DOT__core__DOT__regfile__DOT__GR0 = 0;
+		top.rootp->sh2_cosim__DOT__mult__DOT__MACH = 0;
+		top.rootp->sh2_cosim__DOT__mult__DOT__MACL = 0;
+		for (int c = 0; c < 8; c++) { top.ce = c & 1; top.clk = 1; top.eval(); top.clk = 0; top.eval(); }
+		top.res_n = 1;
+		top.eval();
+		in_access = false;
+	}
+};
+
+// the board's devices and the on-chip peripherals (the accesses MU2000_COSIM_TRACE records)
+bool is_dev(u32 a) { return (a >= 0x800000 && a < 0x1000000) || (a >= 0xffff8000u && a < 0xffffa000u); }
+
+// byte lanes of a request: (address, size) from BA
+bool lanes(u32 a, unsigned ba, u32 &addr, int &size, int &shift)
+{
+	a &= ~3u;
+	switch (ba) {
+	case 0xf: addr = a;     size = 4; shift = 0;  return true;
+	case 0xc: addr = a;     size = 2; shift = 16; return true;
+	case 0x3: addr = a | 2; size = 2; shift = 0;  return true;
+	case 0x8: addr = a;     size = 1; shift = 24; return true;
+	case 0x4: addr = a | 1; size = 1; shift = 16; return true;
+	case 0x2: addr = a | 2; size = 1; shift = 8;  return true;
+	case 0x1: addr = a | 3; size = 1; shift = 0;  return true;
+	default: return false;
+	}
+}
+
+} // namespace
+
+bool sh2_device::cosim_enabled()
+{
+	const char *e = std::getenv("MU2000_COSIM");
+	return e && *e && *e != '0';
+}
+
+static cosim *g_cosim = nullptr;
+static void cosim_report()
+{
+	if (g_cosim && std::getenv("MU2000_COSIM_STATS"))
+		std::fprintf(stderr, "cosim: %llu cycles, %llu bus wait cycles, %llu interrupts, %llu refreshes\n",
+		             (unsigned long long)g_cosim->n_cycles, (unsigned long long)g_cosim->n_wait,
+		             (unsigned long long)g_cosim->n_int, (unsigned long long)g_cosim->bt.n_refresh);
+	if (g_cosim && g_cosim->trace)
+		std::fflush(g_cosim->trace);
+}
+
+void sh2_device::cosim_reset()
+{
+	if (!m_cosim) {
+		auto *c = new cosim;
+		m_cosim = c;
+		if (!g_cosim) { g_cosim = c; std::atexit(cosim_report); }
+		if (const char *t = std::getenv("MU2000_COSIM_TRACE"); t && *t)
+			c->trace = std::fopen(t, "w");
+	}
+	cosim &c = *static_cast<cosim *>(m_cosim);
+	c.reset();
+	c.bt = bus_timing();
+	c.bt.bsc = cosim_bsc();
+}
+
+void sh2_device::cosim_run()
+{
+	cosim &c = *static_cast<cosim *>(m_cosim);
+	auto &t = c.top;
+	while (m_sh2_state->icount > 0) {
+		const u64 now = total_cycles();
+		// interrupt request from S-MU2000's INTC, compared with the core's mask
+		const int lvl = m_sh2_state->internal_irq_level;
+		t.int_lvl = lvl > 0 ? lvl : 0;
+		t.int_vec = u8(m_internal_irq_vector);
+		t.mem_wait = 0;
+		t.eval();
+		t.int_req = lvl > 0 && unsigned(lvl) > t.int_mask;
+		t.eval();
+		bool wait = false;
+		if (t.bus_req) {
+			const u32 a = t.bus_a;
+			const bool wr = t.bus_wr, id = t.bus_id;
+			const unsigned ba = t.bus_ba;
+			u32 addr = 0; int size = 4, shift = 0;
+			if (!lanes(a, ba, addr, size, shift)) { addr = a & ~3u; size = 4; shift = 0; }
+			if (!c.in_access || a != c.key_a || wr != c.key_wr || id != c.key_id || ba != c.key_ba) {
+				c.in_access = true;
+				c.key_a = a; c.key_wr = wr; c.key_id = id; c.key_ba = ba;
+				c.remaining = c.bt.cost(now, addr, size, wr) - 1;
+			}
+			if (c.remaining) {
+				c.remaining--;
+				wait = true;
+				c.n_wait++;
+			} else {
+				c.in_access = false;
+				if (wr) {
+					const u32 d = t.bus_wdata;
+					if (size == 4) write_long(addr, d);
+					else if (size == 2) write_word(addr, u16(d >> shift));
+					else write_byte(addr, u8(d >> shift));
+					// a refresh timer write restarts the refresh schedule
+					if ((addr & ~3u) == 0xffff862c || (addr & ~3u) == 0xffff8630)
+						c.bt.timer_reprogrammed(now + 1);
+					if (c.trace && is_dev(addr))
+						std::fprintf(c.trace, "W %llu %d %08x %x\n", (unsigned long long)now, size, addr,
+						             size == 4 ? d : size == 2 ? u32(u16(d >> shift)) : u32(u8(d >> shift)));
+				} else {
+					u32 v;
+					if (size == 4) v = read_long(addr);
+					else if (size == 2) v = u32(read_word(addr)) << shift;
+					else v = u32(read_byte(addr)) << shift;
+					t.mem_rdata = v;
+					if (c.trace && is_dev(addr))
+						std::fprintf(c.trace, "R %llu %d %08x %x\n", (unsigned long long)now, size, addr,
+						             size == 4 ? v : size == 2 ? u32(u16(v >> shift)) : u32(u8(v >> shift)));
+				}
+			}
+		} else
+			c.in_access = false;
+		t.mem_wait = wait;
+		t.eval();
+		const bool ack = t.int_ack;
+		const u8 vec = t.int_vec;
+		c.clock();
+		if (ack) {
+			c.n_int++;
+			cosim_interrupt_taken(vec);
+		}
+		c.n_cycles++;
+		m_sh2_state->icount--;
+	}
+}
+
+void sh2_device::cosim_stats(u64 &cycles, u64 &waits, u64 &ints, u64 &refreshes)
+{
+	if (!m_cosim) { cycles = waits = ints = refreshes = 0; return; }
+	cosim &c = *static_cast<cosim *>(m_cosim);
+	cycles = c.n_cycles; waits = c.n_wait; ints = c.n_int; refreshes = c.bt.n_refresh;
+}
+
+// Verilator wants a time source when no main() of its own is linked
+double sc_time_stamp() { return 0; }
