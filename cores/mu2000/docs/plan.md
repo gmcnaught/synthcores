@@ -118,6 +118,22 @@ Installed 2026-11-28 from the user's MAME sets `mu2000.zip`, `mu500.zip` (the wa
       registers match, adapt INTC, and write MTU, CMT, A/D, BSC and ports in the same style
       [INF; the register-by-register comparison against the reference's `sh_*.cpp` is the
       first Y2 task].
+- **Unused CPU logic may be cut (user, 2026-11-28).** Instructions, addressing modes, pipeline
+  paths and peripheral functions that the MU2000 firmware never uses may be removed from the CPU
+  to save ALMs. Rules:
+    - **Evidence first:** a cut needs the firmware's instruction and register coverage (the
+      lockstep co-simulation over boot and the MIDI corpus, plus a static scan of the reachable
+      code) showing the feature unused. The coverage list and the features cut go in this plan.
+    - **Detect, don't assume:** in simulation a removed instruction raises a check failure (the
+      bench stops with its PC); in the FPGA it takes the illegal-instruction exception, so a
+      missed use shows as a firmware error, not silent wrong results.
+    - **Upstreamable:** cuts are parameters or `ifdef`s added through patches in
+      `cores/mu2000/hdl/sh2/`, never edits to `modules/srg320-sh/`, so the full core stays
+      available and the parameters can be offered to srg320.
+    - **Gates unchanged:** every Y1/Y2 gate passes with the cut core; the random-program gate runs
+      on the instructions that remain.
+    - Already out by the same rule: DMAC, DTC, WDT, UBC and the cache (the firmware writes `CCR`
+      = 0) [OBS, Y2].
 - **CPU timing: the pipeline is the definition.** `SH_core.sv` is a five-stage pipeline with
   instruction-fetch, load-use and bus-wait stalls (`IF_STALL`, `ID_STALL`, `EX_STALL`,
   `MAWB_STALL`, `BUS_WAIT`) [OBS]. The reference's `sh.cpp` charges fixed cycles per instruction
