@@ -40,8 +40,12 @@ was read in the reference or measured; [INF] marks inferences; [UNK] what is sti
 
 ## ROMs
 
-Not on this machine yet (2026-11-28). Tests find them through `MU2000_ROM_DIR`, laid out the way
-S-MU2000 reads them [OBS, README]:
+Installed 2026-11-28 from the user's MAME sets `mu2000.zip`, `mu500.zip` (the wave ROMs) and
+`swp30.zip`, all nine files matching MAME's SHA-1s [OBS]: `synth-projects/nuked-sc55/firmware/mu2000-mame/`
+(gitignored), with `mame/` as unzipped and `s-mu2000/` laid out the way S-MU2000 reads it
+(`mu2000_flash.bin` built from the v2.01 halves, SHA-1 `3923cc54…74ac`, reset PC `00000BD4`, SP
+`FFFFFFFC`; the wave ROMs and sine table as symlinks into `mame/`). Tests find it through
+`MU2000_ROM_DIR` (the `s-mu2000/` directory). The files [OBS, README]:
 
 | File | Size | Use |
 |---|---|---|
