@@ -1,0 +1,7 @@
+# seed stop_pc instructions writes sha256: y0trace on tests/y0/SEED.hex to its stop PC (tests/y0_check.sh)
+1 00183c 704 52 05611a3dae775b06c0c8bd82f0d869c28f8f8a8524c82bafe992b073eabff5fb
+2 00182a 680 46 6cde17cb9007feaaf5812eee852cb66b7988f55bef5fbf00a3cd5e56cf03ffbd
+3 00181e 687 46 356ff152b577480b430b6ddfe2586700fafd13ee0e46ec63d4c75327200dce55
+4 00180c 690 50 615a3483e1617fa6a1ef3c6d482d77229d5e5acbe3b5c1b7c3f0415de979eaeb
+# fw piano pcm_sha1 log_sha256: render with --boot 8, 5 s, MU2000_Y0_LOG (needs MU2000_ROM_DIR)
+fw piano 13827a14f4f260308ea6403da2c4d052ec192568 dd01e74f81d9bc935e3a70ca7ca3660f5b809ad1b2b5f84f7a10781527f8545f
