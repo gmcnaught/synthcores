@@ -65,6 +65,7 @@ Assumptions:
 | 19 | P2K downloads straight to DDR3 | 18 | yes | the loader bench places packs and SIMMs identically by bytes and direct (3 seeds and a 34 MB SIMM); Quartus build meets timing; the MiSTer smoke test passes, with the main screen well under the 110 s of iteration 18 |
 | 21 | P2K user flash SIMMs (P6) and the P2K release | 18, 19 | yes | the sound bus against MAME's `p2k::intel_flash` and the image transfers against an hps_io model (3 seeds each); RENAME FLASH SIMM 106 → 108 in the system bench and on the MiSTer leaves the images MAME leaves; no late sample; Quartus build meets timing; smoke tests pass; release built by CI and smoke-tested |
 | 22 | MU50 core on the MiSTer (`cores/mu50/docs/plan.md`, U0–U5) | 1, 2 | yes | H8/3003 trace and SWP00 samples identical to MAME (`mu50`) over generated programs and the firmware; U4 corpus hashes identical to MAME's; U5 on the MiSTer |
+| 23 | MU2000 core on the MiSTer (`cores/mu2000/docs/plan.md`, Y0–Y5) | 22 | yes | srg320 SH-2 trace and SWP30 samples identical to S-MU2000 (`317b8fe`, with a pipeline timing patch) over generated programs, register streams and the firmware; Y4 corpus hashes identical to S-MU2000's; Y5 on the MiSTer |
 
 Order: 0 → 1 → 2 and 3 → 4 → 5 and 6 → 8 → 12 (JV-880) → 13 (CZ-101, brief §8's next Phase 1 core; the MT-32 follows it). 9 and 11 fill build wait time. Overnight 2026-11-23 (user): 14, with 15 filling build and simulation wait time. 7 and 10 (M64) are deferred until the open source community answers the M64's open questions (user, 2026-11-22).
 
@@ -307,6 +308,15 @@ CI build of `main`, both smoke tests on that RBF, tag `p2k-YYYYMMDD`, release re
 - ROMs: none on this machine yet; tests use `MU50_ROM_DIR`. U0's test-ROM mode, U1 and U3 run on
   generated programs and register streams and do not wait for them.
 - **Gate:** U4's corpus hashes identical to MAME's, and U5 on the MiSTer.
+
+### 23. MU2000 (2026-11-28, user: "Approved")
+
+- Scope, hardware map and milestones Y0–Y5: `cores/mu2000/docs/plan.md`.
+- Reference: S-MU2000 (BSD-3-Clause, tarboh) at `317b8fe`, checked out at `../s-mu2000`; MAME's
+  `mu2000` is `MACHINE_NOT_WORKING` and lacks S-MU2000's hardware-checked SWP30 changes.
+- ROMs: none on this machine yet; tests use `MU2000_ROM_DIR`. Y0's test-ROM mode, Y1 and Y3 run on
+  generated programs and register streams and do not wait for them.
+- **Gate:** Y4's corpus hashes identical to S-MU2000's, and Y5 on the MiSTer.
 
 ## Not in this session
 
