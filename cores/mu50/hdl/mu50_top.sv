@@ -129,7 +129,9 @@ module mu50_top #(
     logic [15:0] nv_addr;
     logic [7:0]  nv_wdata, nv_rdata;
     logic        core_idle;
-    synthframe_nvsave #(.AW(16), .SHADOW(1'b0)) nvsave (
+    // SHADOW: the CPU stops only for the copy into the shadow (2**16 clocks, 1.3 ms at 50 MHz),
+    // not for a whole SD write (tens of ms) when it wrote the RAM during the first pass
+    synthframe_nvsave #(.AW(16), .SHADOW(1'b1)) nvsave (
         .clk, .rst, .loading(ioctl_download), .image_ok(rom_ok),
         .img_mounted, .img_readonly, .img_size, .sd_lba, .sd_blk_cnt, .sd_rd, .sd_wr, .sd_ack,
         .sd_buff_addr, .sd_buff_dout, .sd_buff_wr, .sd_buff_din,
@@ -169,27 +171,33 @@ module mu50_top #(
     synthframe_midi_rx #(.CLK_HZ(CLK_HZ)) midi (
         .clk, .rst(core_rst), .rxd(uart_rxd), .byte_valid(mb_valid), .byte_data(mb_data),
         .frame_err, .alt);
-    logic [7:0] mq [16];
-    logic [3:0] mq_wp, mq_rp;
+    // the bytes waiting for the serializer: 511 (one M10K, 164 ms at 31,250 baud), so none is
+    // lost while virtual time stands still (an NVRAM save, the OSD) or runs behind real time
+    logic [7:0] mq [512];
+    logic [8:0] mq_wp, mq_rp;
+    logic [7:0] mq_q;                 // the byte being sent, read from mq when it is taken
+    logic       ser_busy;
     wire        mq_empty = mq_wp == mq_rp;
+    wire        mq_we = !core_rst && mb_valid && mq_wp + 9'd1 != mq_rp;
+    wire        mq_take = !core_rst && !ser_busy && !mq_empty;
     always_ff @(posedge clk) begin
-        if (core_rst) mq_wp <= 4'd0;
-        else if (mb_valid && mq_wp + 4'd1 != mq_rp) begin
-            mq[mq_wp] <= mb_data;
-            mq_wp <= mq_wp + 4'd1;
-        end
+        if (mq_we) mq[mq_wp] <= mb_data;
+        if (mq_take) mq_q <= mq[mq_rp];
+    end
+    always_ff @(posedge clk) begin
+        if (core_rst) mq_wp <= 9'd0;
+        else if (mq_we) mq_wp <= mq_wp + 9'd1;
     end
     // serializer in virtual time: edge k of the current byte at t0 + 320 k
-    logic          ser_busy, rx_busy, rx_gap;
-    logic [3:0]    ser_k;
-    logic [9:0]    ser_bits;          // stop, data[7:0], start (sent from bit 0)
+    logic          rx_busy, rx_gap;
+    logic [3:0]    ser_k;             // 0 start, 1-8 mq_q[0..7], 9 stop
     logic [TW-1:0] ser_t, ser_free;   // the next edge's time; when the line is free again
     logic          pre_req, pre_ack, rx_req, rx_done, inj_pending;
     logic [TW-1:0] pre_time;
     always_ff @(posedge clk) begin
         if (core_rst) begin
             ser_busy <= 1'b0;
-            mq_rp <= 4'd0;
+            mq_rp <= 9'd0;
             ser_free <= '0;
             rx_busy <= 1'b0;
             rx_gap <= 1'b0;
@@ -197,9 +205,8 @@ module mu50_top #(
         end else begin
             midi_seen <= 1'b0;
             rx_gap <= rx_done;      // rx_req drops for a clock after each edge (periph Q_WAIT)
-            if (!ser_busy && !mq_empty) begin
-                ser_bits <= {1'b1, mq[mq_rp], 1'b0};
-                mq_rp <= mq_rp + 4'd1;
+            if (mq_take) begin
+                mq_rp <= mq_rp + 9'd1;
                 ser_k <= 4'd0;
                 ser_t <= (vtime[TW-1:0] > ser_free) ? vtime[TW-1:0] : ser_free;
                 ser_busy <= 1'b1;
@@ -274,7 +281,7 @@ module mu50_top #(
         .smp_valid, .smp_l, .smp_r,
         .pre_req, .pre_time, .pre_ack,
         .inj_pending, .inj_pos(ser_t), .inj_time(ser_t),
-        .rx_req, .rx_val(ser_bits[ser_k]), .rx_now(ser_t), .rx_done,
+        .rx_req, .rx_val(ser_k == 4'd0 ? 1'b0 : ser_k == 4'd9 ? 1'b1 : mq_q[3'(ser_k - 4'd1)]), .rx_now(ser_t), .rx_done,
         .midi_tx(sci_txd),
         .keys, .leds, .contrast,
         .r_line, .r_pos, .r_row, .r_code, .r_cg_bits, .r_at_ac, .lcd_on,
