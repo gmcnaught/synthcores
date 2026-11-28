@@ -161,6 +161,38 @@ Installed 2026-11-28 from the user's MAME sets `mu2000.zip`, `mu500.zip` (the wa
 
 Y1 and Y3 run in parallel, as U1 and U3 did for the MU50: they share nothing but the bench.
 
+## Status (2026-11-28)
+
+| # | Result |
+|---|---|
+| Y0 | Done for the CPU and the firmware log; the corpus is Y4 work. `ref/build.sh` clones S-MU2000 at the pin into `out/ref`, applies `ref/patches/0001-y0-trace-and-log.patch` and builds `y0trace` and `render` (`make y0`; 13 s). The patch adds a retire hook to the interpreter (`sh2.cpp`), a write watch to the CPU bus (`membus.h`), the test-ROM tracer `src/y0trace.cpp` and the firmware log (`MU2000_Y0_LOG`: every SWP30 register access as chip, read/write, register, value, sample index, CPU cycle; every sample's master and slave outputs and the 14 + 8 MELI/MELO values). **Test-ROM mode** runs an image as the program ROM of the full MU2000 board (memory map, peripherals idle) with the interpreter: one `I` line per retired instruction (PC, opcode, R0–R15, SR, GBR, VBR, PR, MACH, MACL, cycle) and one `W` line per write (cycle, size, address, data), the writes before the instruction that made them. `tools/sh2_randprog.py` (seeded) emits every instruction form of the reference's decoder once in shuffled order plus N at random; coverage, by the reference's own decoder tables parsed from `sh.cpp`: **141 of 142 handlers retired** in every program; SLEEP left out (needs an interrupt). Seeds 1–4 (`--extra 100`, 7.3 KB images, `tests/y0/*.hex`): 680–704 instructions and 46–52 writes each to the stop PC, no backward jump except the TRAPA round trips; two runs byte-identical; hashes in `tests/y0/expected.txt`. **Firmware** (ROMs from 2026-11-28): S-MU2000's `piano` case (`--boot 8`, 5 s) gives its committed PCM SHA-1 `13827a14…` with the log on and off; two logged runs identical (44.9 MB, SHA-256 in `expected.txt`). Boot to MIDI reception: 7.959 s (`render` without `--boot`). SWP30 accesses: 212,656 over 573,300 samples (0.37 a sample; 0.044 during the 8 s boot, 0.89 after, most of them slave writes: master 12,471 W / 7,158 R, slave 192,003 W / 1,024 R); at most 100 in one sample (boot, sample 234,359). `tests/y0_check.sh` (local) checks all of this; `tests/ci.sh` checks the generator still gives the committed images. The other 62 of S-MU2000's `tests/*.json` hashes are not rerun here |
+
+### Y1 comparison points in `SH_core` [OBS, `modules/srg320-sh/core`]
+
+- Pipeline IF, ID, EX, MA, WB (`PIPE.ID`, `.EX`, `.MA`, `.WB`, then `.WB2`). An instruction with
+  more than one state (`DecInstr_t.LST` > 0, counted by `STATE` at ID) goes down the pipeline as
+  several entries with the same `IR` and `PC`.
+- **Retire point:** the clock with `EN && CE && !WB_STALL && !INST_SPLIT`
+  (`WB_STALL = BUS_STALL | MAWB_STALL`) on which `PIPE.WB` moves to `PIPE.WB2`; `PIPE.WB.PC` and
+  `PIPE.WB.IR` name the instruction. The register file is written there (`REGS_WAN/WAD/WAE`,
+  `REGS_WBN/WBD/WBE`; 5-bit numbers, R0–R15 and PR = 16). Which entry is an instruction's last
+  state is not carried in `DecInstr_t`: the Y1 bench records `STATE == ID_DECI.LST` at issue and
+  follows it down, or a simulation-only field is added in `cores/mu2000/hdl/sh2/` (not in
+  `modules/srg320-sh/`).
+- SR, GBR and VBR are written at EX (`PIPE.EX.DI.CTRL.W`, `!EX_STALL`), MACH/MACL in
+  `SH7604_MULT` (`MAC_SEL/OP/WE` from MA), memory writes on the bus (`BUS_WR`, `BUS_A`,
+  `BUS_DO`, `BUS_BA`) at MA. So the HDL has no single moment with the whole state of one
+  instruction: the Y1 comparator rebuilds the state after each instruction in program order from
+  these writes, and compares it with the reference's `I` line; `W` lines compare with the bus
+  writes in order.
+- Fields both sides give: PC, opcode, R0–R15, SR, GBR, VBR, PR, MACH, MACL, and writes as
+  (size, address, data). Cycles differ by design until the reference's timing patch (Y1): the
+  reference's `cycle` is `total_cycles` after the instruction (`sh.cpp` counts, no stalls);
+  the HDL's is its CE count at the retire point.
+- MAME's delay-slot rule: the interpreter sets PC to the branch target before it runs the slot
+  instruction, so a PC-relative instruction in a slot would use the target address.
+  `sh2_randprog.py` keeps PC-relative instructions, branches, TRAPA, RTE and SLEEP out of slots.
+
 ## Open questions
 
 - **Fit (Y3):** whether the SH-2, its peripherals and the SWP30 fit beside the framework on the
