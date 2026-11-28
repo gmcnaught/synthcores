@@ -8,7 +8,9 @@
 # synthframe_status_strip: its frames differ from 4c45522's only inside the strip
 # (x 12-391, y 412-431). Front-panel art (synthframe_panel_art, cfg/panel.yaml), 2026-11-25:
 # the hashes of each core that took it were recorded again; the MT-32 and P2K benches came with
-# their panels (no earlier renderer hashes). test_panel.py compares against it.
+# their panels (no earlier renderer hashes). Status strip labels (panel_art.py), 2026-11-28: the
+# SC-55, JV-880, CZ-101, MT-32 and P2K hashes were recorded again; their frames differ only in the
+# label row under the strip (7 lines). test_panel.py compares against it.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../../.." && pwd)
