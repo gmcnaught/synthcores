@@ -98,6 +98,37 @@ struct swp30_probe {
     static int32_t meg_m(const S &s, int i) { return s.m_meg->m_m[i]; }
     static int32_t melo_raw(const S &s, int i) { return s.m_melo[i]; }
     static uint64_t keyon_mask(const S &s) { return s.m_keyon_mask; }
+    // the MEG after a sample, with the reference's pending delayed writes (the last three steps)
+    // applied, as its next sample_step's flush_writes will: what the HDL holds (it writes at once)
+    struct Meg {
+        int32_t m[64], r[128];
+        int16_t t[8];
+        int64_t p;
+        bool fn, fz;
+        int32_t idx, idx2;
+        uint32_t ram_write;
+        uint32_t lfo_cnt[24];
+    };
+    static Meg meg(const S &s) {
+        Meg g;
+        auto &e = *s.m_meg;
+        for (int i = 0; i < 64; i++) g.m[i] = e.m_m[i];
+        for (int i = 0; i < 128; i++) g.r[i] = e.m_r[i];
+        g.idx = e.m_ram_index; g.idx2 = s.m_meg_ram_index2;
+        for (int i = 0; i < 3; i++) {
+            const int k = (e.m_delay_3 + i) % 3;
+            if (e.m_mw_reg[k]) g.m[e.m_mw_reg[k]] = int32_t(e.m_mw_value[k]);
+            if (e.m_rw_reg[k]) g.r[e.m_rw_reg[k]] = int32_t(e.m_rw_value[k]);
+            if (e.m_index_active[k]) g.idx = e.m_index_value[k];
+            if (s.m_meg_ix2_act[k]) g.idx2 = s.m_meg_ix2_value[k];
+        }
+        for (int i = 0; i < 8; i++) g.t[i] = e.m_t[i];
+        g.p = e.m_p; g.fn = s.m_meg_flag_n; g.fz = s.m_meg_flag_z;
+        g.ram_write = e.m_ram_write;
+        for (int i = 0; i < 24; i++) g.lfo_cnt[i] = e.m_lfo_counter[i];
+        return g;
+    }
+    static const std::vector<uint16_t> &reverb_ram(const S &s) { return s.m_reverb_ram; }
     // the reference's fixed tables
     static int pitch_base(int i) { return S::streaming_block::pitch_base[i]; }
     static int interp(int t, int i) { return S::streaming_block::interpolation_table[t][i]; }

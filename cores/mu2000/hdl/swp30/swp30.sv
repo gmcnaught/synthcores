@@ -4,10 +4,10 @@
 // reference: the 64 voice outputs and the 32 mixer outputs of every sample, and every voice's
 // state (sim/swp30_bench.cpp).
 //
-// MEG: not in this slice (milestone Y3; docs/plan.md). It is taken as a MEG with an empty
-// program, which is what the reference runs until the CPU loads one: the MEG return registers
-// m20-m2F (mixer inputs 40-4F) hold the mixer's sends of the previous sample, and the DAC
-// outputs (m30-m33) stay zero. MEG register accesses are ignored and read 0.
+// MEG: swp30_meg.sv, run after the mixer each sample (the reference's run_sample: sample_step,
+// then the program). Its m20-m2F are the mixer's inputs 40-4F of the next sample, its m30/m31
+// the DAC pair (adc_step) of the next sample. Its registers (constants, offsets, LFOs, program,
+// map, reverb RAM) go to it through ra_*.
 //
 // A sample runs as four overlapped stages, each in voice order 0-63:
 //   F1  reads the voice's streaming fields (sram, a copy of part of vram) and requests the wave
@@ -60,7 +60,21 @@ module swp30
     output logic        wv_req,
     output logic [31:0] wv_addr,
     input  logic        wv_ack,
-    input  logic [31:0] wv_data
+    input  logic [31:0] wv_data,
+
+    output logic [31:0] dac_out [2],        // the sample's DAC pair (adc_step's m_adc[0], [1])
+    // reverb RAM and sine table (swp30_meg.sv)
+    output logic        rv_req,
+    output logic        rv_we,
+    output logic [17:0] rv_addr,
+    output logic [15:0] rv_wdata,
+    input  logic        rv_ready,
+    input  logic        rv_ack,
+    input  logic [15:0] rv_rdata,
+    output logic        st_req,
+    output logic [14:0] st_addr,
+    input  logic        st_ack,
+    input  logic [15:0] st_data
 );
 `include "swp30_tables.svh"
 
@@ -126,7 +140,41 @@ module swp30
     logic [63:0] keyon_mask;
     logic [15:0] internal_adr;
     logic [31:0] meli [16];
-    logic [31:0] megm [16];          // m20-m2F
+    logic [31:0] megm [16];          // m20-m2F (the MEG's)
+    logic [31:0] mdac [2];
+    logic        ra_valid, ra_done, meg_run, meg_done;
+    logic [15:0] ra_rdata;
+    logic [31:0] meg_seed;
+    logic [31:0] meg_sends [16];
+    always_comb for (int i = 0; i < 16; i++) meg_sends[i] = mix_out[16 + i];
+    swp30_meg meg (
+        .clk, .rst,
+        .ra_valid, .ra_we(cmd_kind == CMD_WRITE), .ra_addr(cmd_addr), .ra_wdata(cmd_data[15:0]),
+        .ra_done, .ra_rdata,
+        .run(meg_run), .sends(meg_sends), .scount(sample_counter), .seed_in(seed),
+        .seed_out(meg_seed), .run_done(meg_done), .mret(megm), .mdac,
+        .rv_req, .rv_we, .rv_addr, .rv_wdata, .rv_ready, .rv_ack, .rv_rdata,
+        .st_req, .st_addr, .st_ack, .st_data
+    );
+    function automatic logic is_meg_reg(input logic [11:0] a);
+        case (a[5:0])
+            6'h21, 6'h23, 6'h25, 6'h27, 6'h29, 6'h2b, 6'h30, 6'h31, 6'h3e, 6'h3f: return 1'b1;
+            default: ;
+        endcase
+        case (a)
+            12'h40e, 12'h40f, 12'h44e, 12'h44f, 12'h48e, 12'h48f,
+            12'h60e, 12'h64e, 12'h68e, 12'h6ce, 12'h70e, 12'h74e, 12'h78e, 12'h7ce,
+            12'h80e, 12'h80f, 12'h84e, 12'h94e, 12'h94f, 12'h98e, 12'h98f: return 1'b1;
+            default: return 1'b0;
+        endcase
+    endfunction
+    function automatic logic [31:0] adc(input logic [31:0] m);
+        logic signed [31:0] x;
+        x = $signed(m) >>> 4;
+        if (x < -32'sh20000) return 32'hfffe0000;
+        if (x > 32'sh1ffff) return 32'h0001ffff;
+        return x;
+    endfunction
     logic [31:0] acc [32];
     assign sample_count = sample_counter;
 
@@ -286,7 +334,7 @@ module swp30
         E_INIT, E_IDLE, E_CMD,
         E_WR0, E_WR1, E_WR2, E_RD0, E_RD1, E_RD2,
         E_KON0, E_KON1, E_KON2, E_KON3,
-        E_RUN, E_MEND
+        E_RUN, E_MEND, E_MEG0, E_MEG1, E_MRA
     } estate_t;
     estate_t st;
     logic go;
@@ -528,6 +576,8 @@ module swp30
         mclr <= 0;
         wv_req <= 0;
         go <= 0;
+        meg_run <= 0;
+        ra_valid <= 0;
         if (vage == 0) vage <= 1;
 
         // wave words come back in order
@@ -545,7 +595,9 @@ module swp30
             dq_w <= 0; dq_r <= 0; dcnt <= 0; dq_n <= 0; cdone <= 0; m2v <= 0;
             rq_w <= 0; rq_r <= 0; rq_n <= 0;
             mq_w <= 0; mq_r <= 0; mq_n <= 0;
-            for (int i = 0; i < 16; i++) begin meli[i] <= 0; megm[i] <= 0; end
+            for (int i = 0; i < 16; i++) meli[i] <= 0;
+            ra_valid <= 0;
+            dac_out[0] <= 0; dac_out[1] <= 0;
             for (int i = 0; i < 32; i++) begin acc[i] <= 0; mix_out[i] <= 0; end
         end else begin
             // ============================================== control and commands
@@ -570,7 +622,8 @@ module swp30
                         CMD_GEN: begin cmd_ready <= 1; st <= E_IDLE; end
                         CMD_MELI: begin meli[cmd_addr[3:0]] <= cmd_data; cmd_ready <= 1; st <= E_IDLE; end
                         CMD_WRITE: begin
-                            if (is_chan_slot(cmd_addr[5:0])) begin
+                            if (is_meg_reg(cmd_addr)) begin ra_valid <= 1; st <= E_MRA; end
+                            else if (is_chan_slot(cmd_addr[5:0])) begin
                                 vra <= cmd_addr[11:6];
                                 mra <= {cmd_addr[5:0] >= 6'h38, cmd_addr[11:6]};
                                 st <= E_WR0;
@@ -588,7 +641,8 @@ module swp30
                             end
                         end
                         default: begin   // CMD_READ
-                            if (is_chan_slot(cmd_addr[5:0])) begin
+                            if (is_meg_reg(cmd_addr)) begin ra_valid <= 1; st <= E_MRA; end
+                            else if (is_chan_slot(cmd_addr[5:0])) begin
                                 vra <= cmd_addr[11:6];
                                 mra <= {cmd_addr[5:0] >= 6'h38, cmd_addr[11:6]};
                                 st <= E_RD0;
@@ -698,9 +752,17 @@ module swp30
                 E_RUN: if (cdone && xi == 6'd32 && mst == M_IDLE && mq_n == 0 && !m2v) st <= E_MEND;
                 E_MEND: begin
                     for (int i = 0; i < 32; i++) begin mix_out[i] <= acc[i]; acc[i] <= 0; end
-                    for (int i = 0; i < 16; i++) megm[i] <= acc[16 + i];
+                    dac_out[0] <= adc(mdac[0]); dac_out[1] <= adc(mdac[1]);
                     sample_counter <= sample_counter + 1;
-                    smp_valid <= 1;
+                    st <= E_MEG0;
+                end
+                // the MEG program, on the sends in mix_out[16:31] and the new sample counter
+                E_MEG0: begin meg_run <= 1; st <= E_MEG1; end
+                E_MEG1: if (meg_done) begin seed <= meg_seed; smp_valid <= 1; st <= E_IDLE; end
+                // a MEG register
+                E_MRA: if (ra_done) begin
+                    if (cmd_kind == CMD_READ) rd_data <= ra_rdata;
+                    cmd_ready <= 1;
                     st <= E_IDLE;
                 end
                 default: st <= E_IDLE;
