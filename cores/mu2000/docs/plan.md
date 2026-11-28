@@ -43,6 +43,12 @@ was read in the reference or measured; [INF] marks inferences; [UNK] what is sti
   The cause is outside this machine's builds [UNK: the author's ROM files or tool versions]. The
   gates use hashes recorded here. Under ASan the arm64 SH-2 JIT overflows a vector in
   `sh2_device::jit::init`; the reference harness runs the interpreter.
+- **SH7040 series hardware manual** (Renesas rej09b0044, 2003-05-26; the user's copy, 925 pages)
+  at `synth-projects/nuked-sc55/firmware/mu2000-mame/docs/` (gitignored), with a `pdftotext`
+  copy. It is the definition where the reference is silent; where the two differ, the gates
+  follow the reference and the plan lists the difference as a real-hardware item. Sections used:
+  2 CPU (execution states), 6 INTC, 9 cache (`CCR` H'FFFF8740, not mapped in the reference),
+  10 BSC, 12 MTU, 14 SCI, 16 mid-speed A/D (the SH7043A's), 17 CMT.
 - **Upstream changes:** S-MU2000 is one person's project and still changing (last push
   2026-11-11). Moving the pin is a deliberate step: rerun every gate, record the changed hashes.
 
