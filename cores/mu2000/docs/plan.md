@@ -84,31 +84,39 @@ S-MU2000 reads them [OBS, README]:
 
 - `cores/mu2000/`: `hdl/` (board), `mister/`, `sim/`, `tests/`, `tools/`, `ref/` (patches and the
   reference harness), `cfg/`, `docs/`.
-- New CPU and sound HDL:
-    - `cores/mu2000/hdl/sh2/` (SH-2 core and the SH7043 peripherals: INTC, MTU, CMT, SCI, A/D,
-      ports, BSC, DMAC if the firmware uses it);
-    - `cores/mu2000/hdl/swp30/` (AWM2, MEG, mixer, the MELI/MELO link between two chips).
-  The MU128, MU500 and MU1000 use the same SH7043 and SWP30 [OBS, MAME `ymmu128.cpp`,
-  `ymmu2000.cpp`]; the MU100 uses one SWP30 with an H8S/2655. `swp30/` moves to `modules/` when
-  a second core needs it.
-- SH-2 core: generated from the reference's `sh.cpp` / `sh2.cpp` by a tool like
-  `cores/mu50/tools/h8h_gen.py`, so traces and cycle counts match by construction.
-- **Existing SH-2 HDL** (checked 2026-11-28): srg320's `SH_core.sv` (857 lines, `VER` 0 = SH-1,
-  1 = SH-2), used by `MiSTer-devel/Saturn_MiSTer` (with SH7604 and SH7034 peripheral sets),
-  `S32X_MiSTer` and `Arcade-PsikyoSH2_MiSTer`, and in srg320's own `SH` repository [OBS]. Not the base here:
-    - **Timing:** it is a five-stage pipeline with load-use and bus-wait stalls (`IF_STALL`,
-      `ID_STALL`, `EX_STALL`, `MAWB_STALL`, `BUS_WAIT`) [OBS]. The reference counts fixed cycles
-      per instruction in `sh.cpp` (33 `icount` decrements) [OBS]. Lockstep needs the reference's
-      counts; the pipeline's would move SWP30 writes between samples [INF].
-    - **Peripherals:** the SH7043's are the SH7040 series' (MTU, CMT, A/D, its INTC); the
-      Saturn core has the SH7604's (FRT, DIVU, cache) and the SH7034's (ITU, PFC) [OBS].
-    - **Licence:** no LICENSE file in any of these repositories and no header in the `rtl/SH`
-      files; only the MiSTer template top (`Saturn.sv`) and `sys/` carry the GPL-2.0-or-later
-      header [OBS]. Using it would need srg320's statement of terms, and GPL terms would make this
-      core GPL rather than MIT.
-  Fallback if the generated core misses size or timing: adapt `SH_core.sv` and change the
-  reference's cycle counts to the pipeline's, after srg320 confirms the terms. Its instruction
-  decode (`SH_pkg.sv`, `SH opcodes.xlsx`) is a cross-check for Y1 either way.
+- **Reuse first (user, 2026-11-28):** take existing MiSTer-ecosystem HDL where it exists, change
+  only what the MU2000 needs, and send general fixes back upstream.
+- **SH-2 core: srg320's**, from `MiSTer-devel/Saturn_MiSTer` at `964714a0` (`rtl/SH/core/`:
+  `SH_core.sv`, `SH_pkg.sv`, `SH_regfile.sv`, `SH_mem.sv`; parameter `VER` 0 = SH-1, 1 = SH-2)
+  [OBS]. The same files are in `Arcade-PsikyoSH2_MiSTer` (identical blobs); `S32X_MiSTer` and
+  srg320's own `SH` repository have older versions [OBS, last core commits 2026-06-17,
+  2026-06-22 (older content), 2022-11-06].
+    - Kept unchanged in `modules/srg320-sh/` with its source commit; MU2000 changes are separate
+      patches or wrappers in `cores/mu2000/hdl/sh2/`. Fixes that are not MU2000-specific (found
+      by the Y1 comparison) go to srg320 with the test program that shows them.
+    - **Peripherals:** the SH7043 is an SH7040-series part: MTU, CMT, A/D, its own INTC priority
+      registers, BSC and PFC. The Saturn core has the SH7034's (ITU, PFC, SCI, DMAC, INTC, BSC,
+      WDT) and the SH7604's [OBS]. Reuse the SH7034's SCI, DMAC and WDT where the SH7043's
+      registers match, adapt INTC, and write MTU, CMT, A/D, BSC and ports in the same style
+      [INF; the register-by-register comparison against the reference's `sh_*.cpp` is the
+      first Y2 task].
+- **CPU timing: the pipeline is the definition.** `SH_core.sv` is a five-stage pipeline with
+  instruction-fetch, load-use and bus-wait stalls (`IF_STALL`, `ID_STALL`, `EX_STALL`,
+  `MAWB_STALL`, `BUS_WAIT`) [OBS]. The reference's `sh.cpp` charges fixed cycles per instruction
+  (33 `icount` decrements) and ignores the BSC's wait states [OBS]. CPU timing moves SWP30 writes
+  between samples, so the two must agree for a bit-exact output gate [INF]. The reference gets a
+  timing patch (`ref/patches/`): a C++ model of the same pipeline stalls and the SH7043 BSC wait
+  states programmed by the firmware. The pipeline follows Hitachi's SH-2 pipeline, so this is
+  expected to move both closer to the real chip than MAME's counts [INF].
+    - After the patch, S-MU2000's own `tests/*.json` hashes no longer apply; Y0 records them
+      before the patch, and the corpus hashes after.
+    - S-MU2000's 440-cycle stall after a master SWP30 write was fitted to hardware with MAME's
+      timing [OBS, `doc/upstream.md` #36]. It is kept; whether it should shrink once the CPU
+      is slower is open.
+- `cores/mu2000/hdl/swp30/` (AWM2, MEG, mixer, the MELI/MELO link between two chips) is new: no
+  SWP30 HDL exists [OBS, 2026-11-28]. The MU128, MU500 and MU1000 use the same SH7043 and SWP30
+  [OBS, MAME `ymmu128.cpp`, `ymmu2000.cpp`]; the MU100 uses one SWP30 with an H8S/2655.
+  `swp30/` moves to `modules/` when a second core needs it.
 - From synthframe and the MU50: `midi_rx`, `midi_tx`, `audio_fifo`, `nvsave` (256 KB work RAM),
   `mem_ddr3` / `mem_arb`, `synthframe_hd44780` with the B04 ROM, the MU50's mulcd LCD drawing,
   `synthframe_panel_art` with MAME's `mu2000.lay` (CC0-1.0).
@@ -127,7 +135,7 @@ S-MU2000 reads them [OBS, README]:
 | # | Milestone | Gate |
 |---|---|---|
 | Y0 | Reference | Patched S-MU2000 logs, per instruction, PC, opcode, registers, SR and cycle count; every bus access with its cycle; every SWP30 register access with chip, sample index and cycle; per-sample master and slave outputs and the MELI/MELO values. A test-ROM mode runs a generated program on the same machine. Same output on two runs. With the ROMs: S-MU2000's own `tests/*.json` hashes reproduced; a MIDI corpus rendered to hashes; accesses per sample counted for the size table |
-| Y1 | SH-2 instruction set | Generated test ROMs covering every SH-2 opcode the reference implements give traces identical to the reference: registers, SR, MACH/MACL, memory writes, cycle counts, delay slots |
+| Y1 | SH-2 instruction set and timing | srg320's core (`VER` = 1) in Verilator runs generated test programs covering every SH-2 opcode the reference implements. Per retired instruction: PC, registers, SR, GBR, VBR, PR, MACH/MACL and memory writes identical to the reference, delay slots included; then the retire cycle identical to the patched reference's pipeline model, with and without wait states |
 | Y2 | SH7043 peripherals and board | INTC, MTU, CMT, SCI0/1, A/D, ports, BSC, SCI4, the HD44780 busy flag, keys and LEDs. Random programs exercising them identical to the reference; then the firmware from power-on identical through boot and the first screen |
 | Y3 | SWP30 | Fed generated register streams and random wave data, the HDL gives the reference's samples: AWM2 first, then the MEG and the mixer, then two chips with MELI/MELO. Then replayed `--trace-swp` logs of the corpus. Measures size, clocks per sample and memory accesses |
 | Y4 | System bench | CPU + two SWP30s + LCD + keys + MIDI A/B from power-on: every corpus hash identical to the reference; LCD and LEDs identical |
@@ -145,9 +153,13 @@ Y1 and Y3 run in parallel, as U1 and U3 did for the MU50: they share nothing but
   reference. Loading samples (SmartMedia) is out of scope.
 - **SCI4 and PLG:** the firmware needs SCI4's registers and interrupt to reach its main loop
   [OBS, `doc/design.md`]; the core has SCI4 with no boards.
-- **Licence (default, following the MU50):** MIT. The core is written from BSD-3-Clause sources
-  (S-MU2000, and MAME through it), so `NOTICE` keeps both notices and names the authors;
-  `ref/` stays BSD-3-Clause.
+- **Licence: needs srg320's terms before `modules/srg320-sh/` is committed.** No LICENSE file
+  in Saturn_MiSTer, S32X_MiSTer, Arcade-PsikyoSH2_MiSTer or srg320/SH, and no header in the
+  `rtl/SH` files; only the MiSTer template top (`Saturn.sv`) and `sys/` carry
+  GPL-2.0-or-later [OBS]. Asking srg320 (an issue on `srg320/SH`) is an external post and waits
+  for the user. If the terms are GPL, the MU2000 core is GPL (as the SC-55 core is) rather than
+  MIT; the parts written from S-MU2000 and MAME keep the BSD-3-Clause notices in `NOTICE`, and
+  `ref/` stays BSD-3-Clause. Y0 and Y3 do not use srg320's code and can start meanwhile.
 - **MU50 side note:** S-MU2000's `doc/upstream.md` #19 reports that MAME's compressed-sample
   decoding (the step zeroed when a sample clamps, the division remainder dropped) differs from
   the real chip, and its version matches 70,000 samples of a real SWP00 capture. MAME's
