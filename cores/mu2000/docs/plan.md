@@ -325,16 +325,18 @@ refreshes due are done ("Y4a: the CPU side in HDL").
 
 | Build, memory latency | Clocks a cycle | Waiting for memory | Samples over budget |
 |---|---|---|---|
-| final, 2 | 1.517 | 13.8 % | 0.508 % (2,178; longest run 275, a 36-sample FIFO) |
+| final, 2 | 1.418 | | 0.146 % (628; longest run 3, a 1-sample FIFO) |
+| with the input registers, before the exact peripheral cost and the CMT's early commit, 2 | 1.517 | 13.8 % | 0.508 % (2,178; longest run 275, a 36-sample FIFO) |
 | before the input registers, 2 | 1.437 | 14.6 % | 0.141 % (603; longest run 3) |
 | before the input registers, 12 | 3.388 | 61.9 % | 98.6 % |
 | before the input registers, 40 | 8.893 | 83.5 % | 99.4 % |
 
-  Final build at latency 2: CPU cycles 65.0 %, a unit's later clocks 8.2 %, device operations
-  5.0 %, the BSC cost 3.6 %, scheduler catch-ups 1.7 %, the port taking a new read 1.3 %, the
-  SWP30 write hold 0.9 %; per sample mean 963 clocks, median 1,062. The input register stages
-  (peripheral top, SCI4) and the two-clock BSC cost added 21.8 M clocks (5.6 %): real-time margin
-  is now thin, so the next step takes clocks back where the fit's slack allows.
+  The input register stages (peripheral top, SCI4) and the two-clock BSC cost first added 21.8 M
+  clocks (1.517 a cycle). Two changes took them back (final: mean 900 clocks a sample, median
+  962): an on-chip peripheral access takes its cost from the lower bound, which is exact there (no
+  external bus, no refresh; 90 % of the BSC-cost waits), and the CMT commits a read or catch-up
+  on its clock 1 (no register changes; the firmware reads the CMT 1.2 M times in 40 M cycles,
+  which were 4.8 M busy clocks).
 - **Caches** (`tools/mu2000_cache_sim.py` over the replay's request log, set-associative LRU):
   ROM reads are 90.3 % of requests, work RAM 8.4 %, DRAM 1.2 %. ROM 32-byte lines: 8 KB 2-way
   99.60 %, 16 KB 4-way 99.85 %, 32 KB 4-way 99.93 %; work RAM 16 KB 2-way 99.33 %; DRAM 64-byte
@@ -342,7 +344,8 @@ refreshes due are done ("Y4a: the CPU side in HDL").
   cache answering hits in 2 clocks in front of DDR3 for each area: about 125,000 misses in the
   replay with 16 KB caches, about 5 M clocks at 40 clocks a miss (1.3 % of the latency-2 total).
 - **Fit** (`sim/syn/cpu_syn`, Quartus 17, standalone, all pins virtual): 14,872 ALMs, 10,930
-  registers; setup slack at 50 MHz +2.65 ns (slow 100 C) / +2.33 ns (slow -40 C), Fmax 56.6 MHz.
+  registers (final: 14,951 ALMs, 10,909 registers, +2.91 / +2.73 ns); before the last two
+  changes setup slack at 50 MHz +2.65 ns (slow 100 C) / +2.33 ns (slow -40 C), Fmax 56.6 MHz.
   The first fit was 6.9 MHz; the paths cut on the way were the bus-cost and scheduler arithmetic,
   the MTU/CMT event recalculation and the address decode into the device units. **Area is over
   the plan:** the budget for the CPU side is about 9,200 ALMs (41,910 less the framework's 11,550

@@ -60,6 +60,8 @@ module sh7043_cmt (
     //   1: cnt_update's counter from n (the read value is taken here: rdata_late);
     //   2: the register change; compute_next_event's rounded time and counts;
     //   3: compute_next_event's sum, a stop's clear, ne -> nx when ne lies after now - 1; commit.
+    // A read or a catch-up changes no register, so clocks 2 and 3 would change nothing but the
+    // anchor: it commits on clock 1 (s1a).
     // The tick advances nx between operations (no operation is ever on a tick clock).
     logic [1:0]  ph;
     st_t         s_r;
@@ -156,6 +158,15 @@ module sh7043_cmt (
         endcase
     end
     assign rdata_late = ph == 2'd1 && k_kind == 2'd0;
+
+    // a read or catch-up's commit on clock 1: clock 3's anchor (nothing else of clocks 2-3 applies)
+    st_t s1a;
+    wire early = k_kind != 2'd1;
+    always_comb begin
+        s1a = s1;
+        if (s1a.ne0 != 48'd0 && s1a.ne0 > tm1_r) s1a.nx0 = s1a.ne0;
+        if (s1a.ne1 != 48'd0 && s1a.ne1 > tm1_r) s1a.nx1 = s1a.ne1;
+    end
 
     // clock 2: the register change; compute_next_event's first half
     st_t         s2;
@@ -283,7 +294,7 @@ module sh7043_cmt (
             if (str[0] && csr[0][6] && ne[0] != 48'd0) e = ne[0];
             if (str[1] && csr[1][6] && ne[1] != 48'd0 && (e == 48'd0 || ne[1] < e)) e = ne[1];
             next_event <= e;
-            ph3_d <= ph == 2'd3;
+            ph3_d <= ph == 2'd3 || (ph == 2'd1 && early);
         end
 
     task automatic put(input st_t x);
@@ -324,7 +335,11 @@ module sh7043_cmt (
                     if (x != 48'd0 && x <= now) nx[ch] <= x + step;
                 end
             end
-            2'd1: begin s_r <= s1; rd_r <= rd1; ph <= 2'd2; end
+            2'd1: begin
+                rd_r <= rd1;
+                if (early) begin put(s1a); ph <= 2'd0; end
+                else begin s_r <= s1; ph <= 2'd2; end
+            end
             2'd2: begin
                 s_r <= s2;
                 start_r <= start2; stop_r <= stop2; nef_r <= nefc2;

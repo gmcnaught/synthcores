@@ -487,7 +487,14 @@ module mu2000_cpu (
                                     mem_busy <= 1'b1; mem_is_rd <= 1'b1;
                                 end
                                 remaining <= 32'd0;
-                                if (!a_cost1) begin
+                                if (a_periph) begin
+                                    // an on-chip peripheral: no external bus and no refresh, so the
+                                    // cost is the lower bound (2 or 3 a bus cycle, as the BSC's query
+                                    // gives without changing its state); this clock was its first cycle
+                                    c_known <= 1'b1; remaining <= 32'(bsc_lb) - 32'd2;
+                                    if (int_ack) begin taken_vec <= int_vec; st <= S_POST; end
+                                    else st <= S_TOP;
+                                end else if (!a_cost1) begin
                                     // this clock was the first wait cycle; the BSC answers next clock
                                     q_pend <= 1'b1; c_known <= 1'b0; r_lb <= bsc_lb; kc <= 7'd1;
                                     q_addr <= acc_addr; q_size <= acc_size; q_wr <= core_wr; q_now <= now;
