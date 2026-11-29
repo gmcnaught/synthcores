@@ -57,7 +57,7 @@ echo "co-simulation identical to the interpreter (writes, and state after every 
 pok=0
 for seed in $(seq 1 "$n"); do
     python3 "$core/tools/sh7043_periph_prog.py" "$seed" "$work/p.bin" --ops 1500 > /dev/null
-    MU2000_SCI_LOOP=1 MU2000_COSIM_SCHED=1 MU2000_COSIM=1 MU2000_COSIM_PERIPH=1 MU2000_COSIM_STATS=1 MU2000_COSIM_CYCLES=2000000 \
+    MU2000_SCI_LOOP=1 MU2000_COSIM_SCHED=1 MU2000_COSIM_HWINT=1 MU2000_COSIM=1 MU2000_COSIM_PERIPH=1 MU2000_COSIM_STATS=1 MU2000_COSIM_CYCLES=2000000 \
         "$cbin/y0trace" "$work/p.bin" 1000000 > /dev/null 2> "$work/p.err"
     if grep -q '^periph check: [0-9].*, 0 mismatches$' "$work/p.err"; then
         pok=$((pok + 1))
@@ -69,7 +69,7 @@ echo "peripheral HDL identical to the reference's peripherals: $pok programs"
 if [ $fw = 1 ]; then
     : "${MU2000_ROM_DIR:?set MU2000_ROM_DIR (the S-MU2000 ROM layout)}"
     python3 "$ref/tools/make_test_midi.py" "$work/midi" > /dev/null
-    MU2000_COSIM=1 MU2000_COSIM_CHECK=1 MU2000_COSIM_PERIPH=1 MU2000_COSIM_SCHED=1 MU2000_COSIM_STATS=1 SMU2000_SH2_JIT=0 SMU2000_MEG_JIT=0 \
+    MU2000_COSIM=1 MU2000_COSIM_CHECK=1 MU2000_COSIM_PERIPH=1 MU2000_COSIM_SCHED=1 MU2000_COSIM_HWINT=1 MU2000_COSIM_STATS=1 SMU2000_SH2_JIT=0 SMU2000_MEG_JIT=0 \
         "$cbin/render" "$MU2000_ROM_DIR" "$work/midi/piano.mid" "$work/piano.wav" 1.000 --single > "$work/fw.out" 2>&1
     grep -E 'Booted|^cosim' "$work/fw.out" || { echo "firmware did not boot"; fail=1; }
     grep -E '^(cosim|periph) check' "$work/fw.out"

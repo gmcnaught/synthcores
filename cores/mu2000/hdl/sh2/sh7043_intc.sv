@@ -10,6 +10,8 @@
 //
 // Operations, one per clock (op_valid): 0 register read, 1 register write (16-bit with a mask),
 // 3 raise(op_vec), 4 IRQ line op_line set to op_state, 5 taken(op_vec).
+// The on-chip units' raises (hw_raise, vectors 64-159) and the IRQ lines driven by HDL devices
+// (hw_line where hw_line_en) are taken every clock as well, after that clock's operation.
 module sh7043_intc (
     input  logic        clk,
     input  logic        rst_n,
@@ -21,6 +23,9 @@ module sh7043_intc (
     input  logic [7:0]  op_vec,
     input  logic [2:0]  op_line,
     input  logic        op_state,
+    input  logic [95:0] hw_raise,    // vectors 64-159 raised this clock by the on-chip units
+    input  logic [7:0]  hw_line,     // IRQ0-7 levels from HDL devices
+    input  logic [7:0]  hw_line_en,  // which IRQ lines hw_line drives
     output logic [15:0] rdata,
     output logic signed [4:0] level, // the request: -1 none
     output logic [7:0]  vector
@@ -65,26 +70,40 @@ module sh7043_intc (
         if (!rst_n) begin
             for (int i = 0; i < 8; i++) ipr[i] <= 16'h0;
             icr <= 16'h0; isr <= 16'h0; lines <= 8'h0; pend <= '0;
-        end else if (op_valid) begin
-            case (op_kind)
-                3'd1: begin
-                    if (op_off < 5'h10) ipr[op_off[3:1]] <= (ipr[op_off[3:1]] & ~op_wmask) | (op_wdata & op_wmask);
-                    else if (op_off == 5'h10) icr <= (icr & ~op_wmask) | (op_wdata & op_wmask);
-                    else if (op_off == 5'h12) isr <= (isr & ~op_wmask) | (op_wdata & op_wmask);
+        end else begin
+            logic [7:0]  ln;
+            logic [95:0] pd;
+            logic [15:0] ic;
+            ln = lines; pd = pend; ic = icr;
+            if (op_valid) begin
+                case (op_kind)
+                    3'd1: begin
+                        if (op_off < 5'h10) ipr[op_off[3:1]] <= (ipr[op_off[3:1]] & ~op_wmask) | (op_wdata & op_wmask);
+                        else if (op_off == 5'h10) ic = (icr & ~op_wmask) | (op_wdata & op_wmask);
+                        else if (op_off == 5'h12) isr <= (isr & ~op_wmask) | (op_wdata & op_wmask);
+                    end
+                    3'd3: if (op_vec >= 8'd64 && op_vec < 8'd160) pd[op_vec - 8'd64] = 1'b1;
+                    3'd4: if (ln[op_line] != op_state) begin
+                        ln[op_line] = op_state;
+                        if (!ic[7 - op_line]) pd[op_line] = op_state;      // level
+                        else if (op_state) pd[op_line] = 1'b1;             // falling edge
+                    end
+                    3'd5: begin
+                        // a level IRQ still asserted stays pending
+                        if (op_vec < 8'd64 || op_vec >= 8'd72 || ic[7 - op_vec[2:0]] || !ln[op_vec[2:0]])
+                            if (op_vec >= 8'd64 && op_vec < 8'd160) pd[op_vec - 8'd64] = 1'b0;
+                    end
+                    default: ;
+                endcase
+            end
+            pd = pd | hw_raise;
+            for (int i = 0; i < 8; i++)
+                if (hw_line_en[i] && ln[i] != hw_line[i]) begin
+                    ln[i] = hw_line[i];
+                    if (!ic[7 - i]) pd[i] = hw_line[i];
+                    else if (hw_line[i]) pd[i] = 1'b1;
                 end
-                3'd3: if (op_vec >= 8'd64 && op_vec < 8'd160) pend[op_vec - 8'd64] <= 1'b1;
-                3'd4: if (lines[op_line] != op_state) begin
-                    lines[op_line] <= op_state;
-                    if (!icr[7 - op_line]) pend[op_line] <= op_state;      // level
-                    else if (op_state) pend[op_line] <= 1'b1;              // falling edge
-                end
-                3'd5: begin
-                    // a level IRQ still asserted stays pending
-                    if (op_vec < 8'd64 || op_vec >= 8'd72 || icr[7 - op_vec[2:0]] || !lines[op_vec[2:0]])
-                        if (op_vec >= 8'd64 && op_vec < 8'd160) pend[op_vec - 8'd64] <= 1'b0;
-                end
-                default: ;
-            endcase
+            lines <= ln; pend <= pd; icr <= ic;
         end
     end
 endmodule

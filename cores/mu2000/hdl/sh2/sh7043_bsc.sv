@@ -10,6 +10,11 @@
 // cycles from the last refresh-timer write, 4 + TRAS cycles that take the external bus and close
 // the DRAM row. An access that finds the bus busy starts when it is free.
 //
+// Refreshes: the reference makes those due by now in a loop at the start of the next external
+// access (and a refresh-timer write in between drops them). Here a cost query for an external
+// access with a refresh due makes one refresh on that clock instead of answering, and raises hold:
+// the requester keeps the query on until hold is low, which answers it.
+//
 // Operations, one per clock: 0 register read, 1 register write (16-bit halves with a byte mask;
 // a write to RTCSR/RTCNT/RTCOR restarts the refresh schedule at now + 1), 7 a cost query for an
 // access (op_addr, op_size, op_write) that starts at now; it returns the cycles from now to the
@@ -27,7 +32,8 @@ module sh7043_bsc (
     input  logic        op_write,    // query: a write
     output logic [15:0] rdata,
     output logic [31:0] cost,        // query result
-    output logic [31:0] n_refresh
+    output logic [31:0] n_refresh,
+    output logic        hold         // a query made a refresh instead: keep it on
 );
     typedef struct packed {
         logic [15:0] bcr1, bcr2, wcr1, wcr2, dcr, rtcsr, rtcnt, rtcor;
@@ -76,20 +82,19 @@ module sh7043_bsc (
         else s.next_refresh = t + 64'(d) * (64'(s.rtcor) + 64'd1 - 64'(s.rtcnt));
     endtask
 
-    // the refreshes due by cycle q; returns the first cycle the bus is free at or after q
+    // one CBR refresh, the earliest due (one iteration of the reference's bus_start loop)
+    task automatic refresh_one(inout st_t s);
+        logic [63:0] r;
+        r = (s.next_refresh > s.bus_free) ? s.next_refresh : s.bus_free;
+        s.bus_free = r + 64'd4 + 64'(s.dcr[13:12]);
+        s.row_open = 1'b0;
+        s.last_cs3_read = 1'b0;
+        s.next_refresh = s.next_refresh + 64'(cks_div(s.rtcsr)) * (64'(s.rtcor) + 64'd1);
+        s.n_refresh = s.n_refresh + 32'd1;
+    endtask
+
+    // the first cycle the bus is free at or after q (the refreshes due by q are already made)
     task automatic bus_start(inout st_t s, input logic [63:0] q, output logic [63:0] start);
-        logic [63:0] period, r;
-        period = 64'(cks_div(s.rtcsr)) * (64'(s.rtcor) + 64'd1);
-        for (int i = 0; i < 64; i++) begin   // refreshes due by q (64 covers a 440-cycle SWP30 stall at the shortest period)
-            if (s.next_refresh <= q && period != 64'd0) begin
-                r = (s.next_refresh > s.bus_free) ? s.next_refresh : s.bus_free;
-                s.bus_free = r + 64'd4 + 64'(s.dcr[13:12]);
-                s.row_open = 1'b0;
-                s.last_cs3_read = 1'b0;
-                s.next_refresh = s.next_refresh + period;
-                s.n_refresh = s.n_refresh + 32'd1;
-            end
-        end
         start = (q > s.bus_free) ? q : s.bus_free;
     endtask
 
@@ -152,6 +157,16 @@ module sh7043_bsc (
         c_out = 32'(sstart - q) + c;
     endtask
 
+    function automatic logic refresh_due(input st_t s);
+        return cks_div(s.rtcsr) != 13'd0 && s.next_refresh <= 64'(now);
+    endfunction
+
+    function automatic logic external(input logic [31:0] a);
+        logic [3:0] ar;
+        ar = area(a);
+        return ar != 4'd10 && ar != 4'd11 && ar != 4'd12;
+    endfunction
+
     always_comb begin
         st_t s;
         logic [31:0] c;
@@ -159,7 +174,11 @@ module sh7043_bsc (
         s = st;
         c = 32'd0;
         rd = 16'h0;
-        if (op_valid) begin
+        hold = 1'b0;
+        if (op_valid && op_kind == 3'd7 && external(op_addr) && refresh_due(s)) begin
+            refresh_one(s);
+            hold = 1'b1;
+        end else if (op_valid) begin
             case (op_kind)
                 3'd0: case (op_addr[4:0])
                         5'h00: rd = s.bcr1;

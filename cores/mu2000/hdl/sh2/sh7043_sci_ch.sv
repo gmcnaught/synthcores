@@ -17,12 +17,15 @@
 // The reference calls the CPU's internal_update() itself after clock starts, stops and event
 // steps; the harness (or the scheduler) delivers those as their own catch-up operations.
 //
-// Synthesis note: clock_start's alignment (t / step + 1) * step is a 48-bit division here (the
-// reference's formula); the scheduler step replaces it with a running phase counter.
+// clock_start aligns the baud clock to the next multiple of the divider, (t / step + 1) * step
+// in the reference. Here ph holds now mod divider, advanced on each tick; a write to SMR or BRR
+// (a new divider) recomputes it from now by a 48-clock restoring division, with busy high
+// meanwhile (the system, or the co-simulation harness, holds the next operation and the tick).
 module sh7043_sci_ch (
     input  logic        clk,
     input  logic        rst_n,
     input  logic [47:0] now,
+    input  logic        tick,       // now moves on by one after this clock
     input  logic        op_valid,
     input  logic [2:0]  op_kind,
     input  logic        op_at_now,
@@ -34,6 +37,7 @@ module sh7043_sci_ch (
     output logic        txd,        // the transmit line
     output logic [47:0] next_event, // the baud clock's next event (0: stopped)
     output logic        req,        // a write or receive-line op that called the CPU's internal_update
+    output logic        busy,       // the divider phase is being recomputed (after an SMR/BRR write)
     output logic [31:0] dbg         // states, counters, clock state, bits (as the check's log prints the reference's)
 );
     localparam logic [2:0] ST_IDLE = 3'd0, ST_START = 3'd1, ST_BIT = 3'd2, ST_PARITY = 3'd3,
@@ -54,6 +58,31 @@ module sh7043_sci_ch (
     } st_t;
 
     st_t st, st_next;
+
+    // now mod the divider, and its recomputation after a divider change
+    logic [16:0] ph;
+    logic [5:0]  dv_n;
+    logic [17:0] dv_rem;
+    wire  [16:0] stp = 17'((17'd2 << (2 * st.smr[1:0])) * (17'(st.brr) + 17'd1));
+    assign busy = dv_n != 6'd0;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ph <= 17'd0;
+            dv_n <= 6'd0;
+            dv_rem <= 18'd0;
+        end else if (op_valid && op_kind == 3'd1 && op_off <= 3'd1) begin
+            dv_n <= 6'd48;
+            dv_rem <= 18'd0;
+        end else if (dv_n != 6'd0) begin
+            logic [17:0] r2;
+            r2 = {dv_rem[16:0], now[dv_n - 6'd1]};
+            if (r2 >= {1'b0, stp}) r2 = r2 - {1'b0, stp};
+            dv_rem <= r2;
+            dv_n <= dv_n - 6'd1;
+            if (dv_n == 6'd1) ph <= r2[16:0];
+        end else if (tick)
+            ph <= (ph + 17'd1 == stp) ? 17'd0 : ph + 17'd1;
+    end
 
     function automatic logic [16:0] divider(input st_t s);
         return 17'((17'd2 << (2 * s.smr[1:0])) * (17'(s.brr) + 17'd1));
@@ -118,9 +147,15 @@ module sh7043_sci_ch (
         // INTERNAL_ASYNC
         step = divider(s);
         s.clock_step = step;
-        s.clock_event = (t / 48'(step) + 48'd1) * 48'(step);
+        s.clock_event = t - 48'(t_mod(t)) + 48'(step);
         s.cu = 1'b1;
     endtask
+
+    // t mod the divider, for t = now or now - 1 (from ph = now mod the divider)
+    function automatic logic [16:0] t_mod(input logic [47:0] t);
+        if (t == now) return ph;
+        return ph == 17'd0 ? stp - 17'd1 : ph - 17'd1;
+    endfunction
 
     task automatic clock_stop(inout st_t s, input logic [1:0] mode);
         s.clock_state = s.clock_state & ~mode;

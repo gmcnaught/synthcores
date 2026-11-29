@@ -28,6 +28,7 @@ module mu2000_sci4 (
     input  logic [7:0]  op_data,
     output logic [7:0]  rdata,
     output logic [3:0]  irq,          // the channels' interrupt lines (0/1: IRQ0, 3: IRQ1 on the board)
+    output logic [3:0]  irq_next,     // the lines after this clock's operation (the INTC takes them on the same edge)
     output logic        timers_due    // a timer is due by now
 );
     localparam logic [47:0] NEVER = '1;
@@ -174,5 +175,8 @@ module mu2000_sci4 (
         end
     end
 
-    always_comb for (int i = 0; i < 4; i++) irq[i] = ch[i].irq;
+    always_comb for (int i = 0; i < 4; i++) begin
+        irq[i] = ch[i].irq;
+        irq_next[i] = nx[i].irq;
+    end
 endmodule

@@ -168,6 +168,8 @@ int main(int argc, char **argv)
     top.res_n = 1;
     top.eval();
 
+    const char *ce1_env = std::getenv("SH2_BENCH_CE1");
+    const bool ce1 = ce1_env && *ce1_env == '1';
     uint32_t cycle = 0;
     const uint64_t limit_cycles = max * 64 + 1000;
     bool stopped = false;
@@ -175,14 +177,16 @@ int main(int argc, char **argv)
         cur_cycle = cycle;
         top.cycle = cycle;
         top.dbg = cycle >= debug_from && cycle < debug_from + 40;
-        // two clocks per CPU cycle, CE on the first (the core's register file writes its
-        // second port in the clock after a CE edge)
+        // two clocks per CPU cycle, CE on the first, as the Saturn drives the core; with
+        // SH2_BENCH_CE1=1 one clock per cycle, CE on every clock (hdl/sh2/sh2_regfile_1ce.sv)
         top.ce = 1;
         top.clk = 1; top.eval();
         top.clk = 0; top.eval();
-        top.ce = 0;
-        top.clk = 1; top.eval();
-        top.clk = 0; top.eval();
+        if (!ce1) {
+            top.ce = 0;
+            top.clk = 1; top.eval();
+            top.clk = 0; top.eval();
+        }
         cycle++;
         if (last_retired && insts[last_retired].pc == stop_pc) { stopped = true; break; }
         if (last_retired >= max) break;
