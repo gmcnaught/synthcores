@@ -34,6 +34,9 @@ module sh7043_periph (
     output logic [47:0] mtu_next_event,
     output logic signed [4:0] intc_level,
     output logic [7:0]  intc_vector,
+    output logic signed [4:0] intc_level_r,       // the request registered (for the CPU), and whether it is current
+    output logic [7:0]  intc_vector_r,
+    output logic        intc_settled,
     output logic [3:0]  sci_raise0, sci_raise1,   // ERI, RXI, TXI, TEI raised by this operation
     output logic [1:0]  sci_txd,
     output logic [47:0] sci_next_event0, sci_next_event1,
@@ -162,7 +165,8 @@ module sh7043_periph (
         .op_valid(op_valid && (op_kind >= 3'd3 || (op_kind < 3'd2 && intc_sel))), .op_kind,
         .op_off(5'(op_addr - 32'hffff8348)), .op_wdata, .op_wmask, .op_vec, .op_line, .op_state,
         .hw_raise(hw_int ? hw_raise : 96'd0), .hw_line(irq_line), .hw_line_en(irq_line_en),
-        .rdata(intc_rd), .level(intc_level), .vector(intc_vector)
+        .rdata(intc_rd), .level(intc_level), .vector(intc_vector), .level_r(intc_level_r), .vector_r(intc_vector_r),
+        .settled(intc_settled)
     );
     assign rdata = bsc_sel ? bsc_rd : port_sel ? port_rd : adc_sel ? (adc_unit ? adc_rd1 : adc_rd0) : sci_sel ? {8'h00, op_addr[4] ? sci_rd1 : sci_rd0} : intc_sel ? intc_rd : mtu_sel ? mtu_rd : cmt_rd;
 endmodule

@@ -66,8 +66,9 @@ module sh7043_mtu (
     logic [47:0] ev [3];
     logic [5:0]  rs [3];
     logic [2:0]  rq;
+    genvar g;
     generate
-    for (genvar g = 0; g < 3; g++) begin : ch
+    for (g = 0; g < 3; g++) begin : ch
         localparam int TG = g == 1 ? 2 : 4;
         localparam logic [7:0] TM = g == 1 ? 8'h4c : 8'h60;
         localparam logic [7:0] IB = g == 0 ? 8'd88 : g == 1 ? 8'd96 : 8'd112;
@@ -106,8 +107,8 @@ module sh7043_mtu (
             default: rdata = 16'h0;
         endcase
         next_event = 48'd0;
-        for (int g = 0; g < 3; g++)
-            if (ev[g] != 48'd0 && (next_event == 48'd0 || ev[g] < next_event)) next_event = ev[g];
+        for (int k = 0; k < 3; k++)
+            if (ev[k] != 48'd0 && (next_event == 48'd0 || ev[k] < next_event)) next_event = ev[k];
     end
 
     always_ff @(posedge clk or negedge rst_n) begin

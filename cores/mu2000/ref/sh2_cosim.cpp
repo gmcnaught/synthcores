@@ -573,6 +573,8 @@ static void sci_tx_hook(int sci, int state)
 static void sci_rx_hook(int sci, int state)
 {
 	if (!g_cosim || !g_cosim->pc) return;
+	// the Y4 replay bench (sim/mu2000_cpu_bench.cpp) applies MIDI-in line changes from the trace
+	if (g_cosim->trace) std::fprintf(g_cosim->trace, "M %llu %d %d\n", (unsigned long long)g_now_hook(), sci & 1, state != 0);
 	g_cosim->pc->op(6, false, 0, 0, 0, g_now_hook(), 0, unsigned(sci & 1), state != 0);
 	// MIDI in comes at the top of a cycle (the run loop's midi_step): with patch 0009 an event it
 	// makes due fires there, before the CPU's cycle

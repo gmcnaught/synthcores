@@ -47,65 +47,94 @@ module sh7043_cmt (
     } st_t;
 
     function automatic st_t get_st();
-        return '{str: str, csr0: csr[0], csr1: csr[1], cnt0: cnt[0], cnt1: cnt[1], cor0: cor[0], cor1: cor[1],
-                 ne0: ne[0], ne1: ne[1], nx0: nx[0], nx1: nx[1]};
+        // field order of st_t (Quartus 17 takes no assignment pattern of variables)
+        return st_t'({str, csr[0], csr[1], cnt[0], cnt[1], cor[0], cor[1], ne[0], ne[1], nx[0], nx[1]});
     endfunction
 
     st_t st_next;
 
+    // One operation a clock, in the reference's order, with each step built once a channel
+    // (Quartus makes a copy per call site): catch_up (which ends in cnt_update when it fires),
+    // cnt_update (a second one after catch_up's changes nothing), the register change,
+    // compute_next_event.
     always_comb begin
         st_t s;
         logic [47:0] t;
-        logic [1:0] ir;
-        logic [15:0] rd;
+        logic [1:0] ir, do_catch, do_cnt, do_nef;
+        logic [15:0] rd, old_str;
         logic cu;
         s = get_st();
         ir = 2'b00; rd = 16'h0; cu = 1'b0;
+        do_catch = 2'b00; do_cnt = 2'b00; do_nef = 2'b00;
+        old_str = s.str;
         t = (op_kind == 2'd2 && op_at_now) ? now : (now == 48'd0 ? 48'd0 : now - 48'd1);
-        if (op_valid) begin
+        if (op_valid)
             case (op_kind)
-                2'd0: begin
-                    case (op_off)
-                        4'h0: rd = s.str;
-                        4'h2: begin catch_up(s, 0, t, ir); rd = s.csr0; end
-                        4'h4: begin catch_up(s, 0, t, ir); cnt_update(s, 0, t); rd = s.cnt0; end
-                        4'h6: rd = s.cor0;
-                        4'h8: begin catch_up(s, 1, t, ir); rd = s.csr1; end
-                        4'ha: begin catch_up(s, 1, t, ir); cnt_update(s, 1, t); rd = s.cnt1; end
-                        4'hc: rd = s.cor1;
-                        default: rd = 16'h0;
-                    endcase
-                end
-                2'd1: begin
-                    case (op_off)
-                        4'h0: begin
-                            logic [15:0] old;
-                            cnt_update(s, 0, t); cnt_update(s, 1, t);
-                            old = s.str;
-                            s.str = (s.str & ~op_wmask) | (op_wdata & op_wmask);
-                            if (!old[0] && s.str[0]) next_event_from(s, 0, t);
-                            else if (!s.str[0]) begin s.ne0 = 48'd0; s.nx0 = 48'd0; end
-                            if (!old[1] && s.str[1]) next_event_from(s, 1, t);
-                            else if (!s.str[1]) begin s.ne1 = 48'd0; s.nx1 = 48'd0; end
-                            cu = 1'b1;
-                        end
-                        4'h2: begin cnt_update(s, 0, t); s.csr0 = (s.csr0 & ~op_wmask) | (op_wdata & op_wmask); end
-                        4'h8: begin cnt_update(s, 1, t); s.csr1 = (s.csr1 & ~op_wmask) | (op_wdata & op_wmask); end
-                        4'h4: begin s.cnt0 = (s.cnt0 & ~op_wmask) | (op_wdata & op_wmask);
-                                    if (s.str[0]) begin next_event_from(s, 0, t); cu = 1'b1; end end
-                        4'ha: begin s.cnt1 = (s.cnt1 & ~op_wmask) | (op_wdata & op_wmask);
-                                    if (s.str[1]) begin next_event_from(s, 1, t); cu = 1'b1; end end
-                        4'h6: begin cnt_update(s, 0, t); s.cor0 = (s.cor0 & ~op_wmask) | (op_wdata & op_wmask);
-                                    if (s.str[0]) begin next_event_from(s, 0, t); cu = 1'b1; end end
-                        4'hc: begin cnt_update(s, 1, t); s.cor1 = (s.cor1 & ~op_wmask) | (op_wdata & op_wmask);
-                                    if (s.str[1]) begin next_event_from(s, 1, t); cu = 1'b1; end end
-                        default: ;
-                    endcase
-                end
-                2'd2: begin catch_up(s, 0, t, ir); catch_up(s, 1, t, ir); end
+                2'd0: case (op_off)
+                    4'h2: do_catch[0] = 1'b1;
+                    4'h4: begin do_catch[0] = 1'b1; do_cnt[0] = 1'b1; end
+                    4'h8: do_catch[1] = 1'b1;
+                    4'ha: begin do_catch[1] = 1'b1; do_cnt[1] = 1'b1; end
+                    default: ;
+                endcase
+                2'd1: case (op_off)
+                    4'h0: do_cnt = 2'b11;
+                    4'h2: do_cnt[0] = 1'b1;
+                    4'h8: do_cnt[1] = 1'b1;
+                    4'h4: do_nef[0] = 1'b1;
+                    4'ha: do_nef[1] = 1'b1;
+                    4'h6: begin do_cnt[0] = 1'b1; do_nef[0] = 1'b1; end
+                    4'hc: begin do_cnt[1] = 1'b1; do_nef[1] = 1'b1; end
+                    default: ;
+                endcase
+                2'd2: do_catch = 2'b11;
                 default: ;
             endcase
+        for (int ch = 0; ch < 2; ch++) begin
+            logic [47:0] n;
+            logic fired;
+            n = ch ? s.ne1 : s.ne0;
+            fired = do_catch[ch] && n != 48'd0 && t >= n;
+            if (fired) begin
+                if (ch) begin s.csr1 = s.csr1 | 16'h0080; if (s.csr1[6]) ir[1] = 1'b1; end
+                else    begin s.csr0 = s.csr0 | 16'h0080; if (s.csr0[6]) ir[0] = 1'b1; end
+            end
+            if (fired || do_cnt[ch]) cnt_update(s, ch, t);
         end
+        if (op_valid && op_kind == 2'd1)
+            case (op_off)
+                4'h0: begin s.str = (s.str & ~op_wmask) | (op_wdata & op_wmask); cu = 1'b1; end
+                4'h2: s.csr0 = (s.csr0 & ~op_wmask) | (op_wdata & op_wmask);
+                4'h8: s.csr1 = (s.csr1 & ~op_wmask) | (op_wdata & op_wmask);
+                4'h4: s.cnt0 = (s.cnt0 & ~op_wmask) | (op_wdata & op_wmask);
+                4'ha: s.cnt1 = (s.cnt1 & ~op_wmask) | (op_wdata & op_wmask);
+                4'h6: s.cor0 = (s.cor0 & ~op_wmask) | (op_wdata & op_wmask);
+                4'hc: s.cor1 = (s.cor1 & ~op_wmask) | (op_wdata & op_wmask);
+                default: ;
+            endcase
+        for (int ch = 0; ch < 2; ch++) begin
+            logic start, stop;
+            start = op_valid && op_kind == 2'd1 && op_off == 4'h0 && !old_str[ch] && s.str[ch];
+            stop  = op_valid && op_kind == 2'd1 && op_off == 4'h0 && !s.str[ch];
+            if (start || (do_nef[ch] && s.str[ch])) begin
+                next_event_from(s, ch, t);
+                cu = 1'b1;
+            end else if (stop) begin
+                if (ch) begin s.ne1 = 48'd0; s.nx1 = 48'd0; end
+                else    begin s.ne0 = 48'd0; s.nx0 = 48'd0; end
+            end
+        end
+        if (op_valid && op_kind == 2'd0)
+            case (op_off)
+                4'h0: rd = s.str;
+                4'h2: rd = s.csr0;
+                4'h4: rd = s.cnt0;
+                4'h6: rd = s.cor0;
+                4'h8: rd = s.csr1;
+                4'ha: rd = s.cnt1;
+                4'hc: rd = s.cor1;
+                default: rd = 16'h0;
+            endcase
         // ne is the anchor of the match times: once it lies after now - 1 it is the next match, and
         // later matches follow it with the (possibly new) step; nx follows from there
         begin
@@ -132,16 +161,24 @@ module sh7043_cmt (
     endtask
 
     // the reference's cnt_update(): next event moved past t, counter from it
+    // shifts by the clock select (3, 5, 7 or 9: phi/8 ... phi/512) as 4-way choices
+    function automatic logic [47:0] shl_cks(input logic [47:0] v, input logic [1:0] k);
+        case (k) 2'd0: return v << 3; 2'd1: return v << 5; 2'd2: return v << 7; default: return v << 9; endcase
+    endfunction
+    function automatic logic [15:0] shr16_cks(input logic [47:0] v, input logic [1:0] k);
+        case (k) 2'd0: return v[18:3]; 2'd1: return v[20:5]; 2'd2: return v[22:7]; default: return v[24:9]; endcase
+    endfunction
+
     task automatic cnt_update(inout st_t s, input int ch, input logic [47:0] t);
         logic [47:0] n, x, step, d;
         logic [15:0] c;
-        logic [4:0] sh;
+        logic [1:0] k;
         if (!s.str[ch]) return;
         n = ch ? s.ne1 : s.ne0;
         x = ch ? s.nx1 : s.nx0;
         c = ch ? s.cor1 : s.cor0;
-        sh = cks_shift(ch ? s.csr1 : s.csr0);
-        step = 48'(c + 17'd1) << sh;
+        k = ch ? s.csr1[1:0] : s.csr0[1:0];
+        step = shl_cks(48'(c + 17'd1), k);
         if (n == 48'd0) return;
         if (t >= n) begin
             // the first match after t: nx is the first after now - 1; one more step when t = now
@@ -149,22 +186,22 @@ module sh7043_cmt (
             if (t >= n) n = n + step;
         end
         d = n - t;
-        if (ch) begin s.ne1 = n; s.cnt1 = c - 16'((d - 48'd1) >> sh); end
-        else    begin s.ne0 = n; s.cnt0 = c - 16'((d - 48'd1) >> sh); end
+        if (ch) begin s.ne1 = n; s.cnt1 = c - shr16_cks(d - 48'd1, k); end
+        else    begin s.ne0 = n; s.cnt0 = c - shr16_cks(d - 48'd1, k); end
     endtask
 
     // the reference's compute_next_event()
     task automatic next_event_from(inout st_t s, input int ch, input logic [47:0] t);
-        logic [47:0] tm, step1, n;
-        logic [4:0] sh;
+        logic [47:0] tm, m, n;
+        logic [1:0] k;
         logic signed [17:0] counts;
-        sh = cks_shift(ch ? s.csr1 : s.csr0);
-        step1 = 48'd1 << sh;
+        k = ch ? s.csr1[1:0] : s.csr0[1:0];
+        m = shl_cks(48'd1, k) - 48'd1;
         tm = t;
-        if ((tm & (step1 - 48'd1)) != 48'd0) tm = (tm | (step1 - 48'd1)) + 48'd1;
+        if ((tm & m) != 48'd0) tm = (tm | m) + 48'd1;
         counts = 18'sd1 + $signed({2'b00, ch ? s.cor1 : s.cor0}) - $signed({2'b00, ch ? s.cnt1 : s.cnt0});
         if (counts < 0) counts = counts + 18'sd65536;
-        n = tm + (48'(counts) << sh);
+        n = tm + shl_cks(48'(counts), k);
         if (ch) begin s.ne1 = n; s.nx1 = n; end
         else    begin s.ne0 = n; s.nx0 = n; end
     endtask
@@ -196,7 +233,7 @@ module sh7043_cmt (
                 for (int ch = 0; ch < 2; ch++) begin
                     logic [47:0] x, step;
                     x = ch ? st_next.nx1 : st_next.nx0;
-                    step = 48'((ch ? st_next.cor1 : st_next.cor0) + 17'd1) << cks_shift(ch ? st_next.csr1 : st_next.csr0);
+                    step = shl_cks(48'((ch ? st_next.cor1 : st_next.cor0) + 17'd1), ch ? st_next.csr1[1:0] : st_next.csr0[1:0]);
                     if (x != 48'd0 && x <= now) nx[ch] <= x + step;
                 end
             end

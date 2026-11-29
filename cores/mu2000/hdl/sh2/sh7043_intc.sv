@@ -28,7 +28,10 @@ module sh7043_intc (
     input  logic [7:0]  hw_line_en,  // which IRQ lines hw_line drives
     output logic [15:0] rdata,
     output logic signed [4:0] level, // the request: -1 none
-    output logic [7:0]  vector
+    output logic [7:0]  vector,
+    output logic signed [4:0] level_r, // the request a clock later (for the CPU)
+    output logic [7:0]  vector_r,
+    output logic        settled     // level_r/vector_r are the current state's (no change on the last clock)
 );
     logic [15:0] ipr [8];
     logic [15:0] icr, isr;
@@ -42,21 +45,44 @@ module sh7043_intc (
         return 5'd8 + 5'((v - 8'd72) >> 2);
     endfunction
 
+    // The request: the pending vector with the highest level, the lowest vector on a tie. Each IPR
+    // slot (IRQ0-7 one vector each, then four vectors a slot, all at the slot's level) gives its
+    // lowest pending vector; a tree over the slots in vector order keeps the left one on a tie
+    // (30 slots: IPRH's last two have no vectors here).
+    typedef struct packed { logic signed [4:0] lv; logic [7:0] v; } cand_t;
+    function automatic cand_t pick(input cand_t a, input cand_t b);
+        return (b.lv > a.lv) ? b : a;
+    endfunction
+    cand_t req_c;
     always_comb begin
-        logic signed [4:0] best;
-        logic [7:0] bv;
-        best = -5'sd1; bv = 8'd0;
-        for (int i = 0; i < 96; i++) begin
-            if (pend[i]) begin
-                logic [4:0] sl;
-                logic [3:0] lv;
-                sl = slot_of(8'(64 + i));
-                lv = 4'(ipr[sl[4:2]] >> (12 - 4 * sl[1:0]));
-                if ($signed({1'b0, lv}) > best) begin best = $signed({1'b0, lv}); bv = 8'(64 + i); end
-            end
+        cand_t c [32];
+        for (int sl = 0; sl < 32; sl++) begin
+            logic [3:0] lv;
+            logic [7:0] v;
+            logic any;
+            lv = 4'(ipr[sl >> 2] >> (12 - 4 * (sl & 3)));
+            v = 8'd0; any = 1'b0;
+            if (sl < 8) begin
+                any = pend[sl]; v = 8'(64 + sl);
+            end else if (sl < 30)                   // vectors 72-159: slots 8-29
+                for (int k = 3; k >= 0; k--)
+                    if (pend[8 + 4 * (sl - 8) + k]) begin any = 1'b1; v = 8'(72 + 4 * (sl - 8) + k); end
+            c[sl] = any ? cand_t'({$signed({1'b0, lv}), v}) : cand_t'({-5'sd1, 8'd0});
         end
-        level = best;
-        vector = bv;
+        for (int w = 16; w >= 1; w = w / 2)
+            for (int i = 0; i < w; i++) c[i] = pick(c[2 * i], c[2 * i + 1]);
+        req_c = c[0];
+    end
+    assign level = req_c.lv;
+    assign vector = req_c.v;
+    // registered copy for the CPU (settled: it is the request of the current state)
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            level_r <= -5'sd1; vector_r <= 8'd0; settled <= 1'b1;
+        end else begin
+            level_r <= req_c.lv; vector_r <= req_c.v;
+            settled <= !(op_valid && op_kind != 3'd0) && hw_raise == 96'd0 && ((hw_line ^ lines) & hw_line_en) == 8'd0;
+        end
     end
 
     always_comb begin

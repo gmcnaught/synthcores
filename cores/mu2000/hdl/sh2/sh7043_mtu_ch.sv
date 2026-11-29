@@ -98,12 +98,14 @@ module sh7043_mtu_ch #(
     endtask
 
     // does the eager counter step at now (the scaled time changes from now - 1 to now)
+    // ((now - 1 + phase) >> div) != ((now + phase) >> div): the low div bits of now + phase are 0
+    // (div <= 11, phase < 2^div, so 16 bits of now suffice)
     function automatic logic steps_at_now(input st_t s);
-        logic [47:0] a, b;
+        logic [15:0] x, m;
         if (!s.active || !s.clock_ok || now == 48'd0) return 1'b0;
-        a = (now - 48'd1 + 48'(s.phase)) >> s.div;
-        b = (now + 48'(s.phase)) >> s.div;
-        return a != b;
+        x = now[15:0] + s.phase;
+        m = (16'd1 << s.div) - 16'd1;
+        return (x & m) == 16'd0;
     endfunction
 
     // the reference's update_counter(x), x = now - 1 or now
@@ -144,19 +146,42 @@ module sh7043_mtu_ch #(
                 end
                 if (delay > nd) delay = nd;
             end
-        if (delay != 32'hffffffff)
-            s.ev = ((((cur + (48'd1 << s.div) - 48'(s.phase)) >> s.div) + 48'(delay) - 48'd1) << s.div) + 48'(s.phase);
+        // ((((cur + 2^div - phase) >> div) + delay - 1) << div) + phase, without 48-bit shifters
+        if (delay != 32'hffffffff) begin
+            logic [47:0] x, m;
+            m = 48'((16'd1 << s.div) - 16'd1);
+            x = cur + 48'(m) + 48'd1 - 48'(s.phase);
+            s.ev = (x & ~m) + (48'(delay - 32'd1) << s.div) + 48'(s.phase);
+        end
         else
             s.ev = 48'd0;
     endtask
 
+    // One operation a clock, in the reference's order: the update (update_counter) if the
+    // operation makes one, then the register change, then recalc_event if it makes one. Each of
+    // the three is built once (Quartus makes a copy per call site).
     always_comb begin
         st_t s;
         logic [5:0] rs;
         logic [15:0] rd;
-        logic [47:0] tm1;
+        logic [47:0] tm1, rec_cur;
+        logic do_upd, upd_now, do_rec, due;
         s = st; rs = 6'b0; rd = 16'h0;
         tm1 = (now == 48'd0) ? 48'd0 : now - 48'd1;
+        due = s.ev != 48'd0 && (op_at_now ? now : tm1) >= s.ev;
+        do_upd = 1'b0; upd_now = 1'b0; do_rec = 1'b0; rec_cur = tm1;
+        if (op_valid)
+            case (op_kind)
+                4'd0: do_upd = op_reg == 4'd5;
+                4'd1: begin
+                    do_upd = op_reg == 4'd0 || (op_reg >= 4'd3 && op_reg <= 4'd5) || (op_reg >= 4'd8 && op_reg <= 4'd11);
+                    do_rec = do_upd;
+                end
+                4'd2: begin do_upd = due; upd_now = s.ev == now; do_rec = due; rec_cur = s.ev; end
+                4'd3: begin do_upd = 1'b1; do_rec = 1'b1; end
+                default: ;
+            endcase
+        if (do_upd) update(s, upd_now, rs);
         if (op_valid) begin
             case (op_kind)
                 4'd0: case (op_reg)
@@ -165,7 +190,7 @@ module sh7043_mtu_ch #(
                     4'd2: rd = {8'h0, s.tior};
                     4'd3: rd = {8'h0, s.tier};
                     4'd4: rd = {8'h0, s.tsr};
-                    4'd5: begin update(s, 1'b0, rs); rd = (s.tmdr[3:0] != 4'h0) ? 16'h0 : s.tcnt; end
+                    4'd5: rd = (s.tmdr[3:0] != 4'h0) ? 16'h0 : s.tcnt;
                     4'd8: rd = s.tgr0;
                     4'd9: rd = s.tgr1;
                     4'd10: rd = s.tgr2;
@@ -175,7 +200,6 @@ module sh7043_mtu_ch #(
                 4'd1: case (op_reg)
                     4'd0: begin
                         logic [3:0] ct;
-                        update(s, 1'b0, rs);
                         s.tcr = op_wdata[7:0];
                         case (s.tcr[6:5])
                             2'b00: s.clr = 3'd4;
@@ -195,38 +219,26 @@ module sh7043_mtu_ch #(
                         end else begin
                             s.clock_ok = 1'b0; s.div = 4'd0; s.phase = 16'd0;
                         end
-                        recalc(s, tm1);
                     end
                     4'd1: s.tmdr = op_wdata[7:0];
                     4'd2: s.tior = op_wdata[7:0];
-                    4'd3: begin update(s, 1'b0, rs); s.tier = op_wdata[7:0]; recalc(s, tm1); end
-                    4'd4: begin update(s, 1'b0, rs); s.tsr = (op_wdata[7:0] & 8'h80) | (s.tsr & ~op_wdata[7:0] & 8'h7f); recalc(s, tm1); end
-                    4'd5: begin update(s, 1'b0, rs); s.tcnt = (s.tcnt & ~op_wmask) | (op_wdata & op_wmask);
-                                s.e = s.tcnt; s.u = 5'b0; recalc(s, tm1); end
-                    4'd8: begin update(s, 1'b0, rs); s.tgr0 = (s.tgr0 & ~op_wmask) | (op_wdata & op_wmask); recalc(s, tm1); end
-                    4'd9: begin update(s, 1'b0, rs); s.tgr1 = (s.tgr1 & ~op_wmask) | (op_wdata & op_wmask); recalc(s, tm1); end
-                    4'd10: begin update(s, 1'b0, rs); s.tgr2 = (s.tgr2 & ~op_wmask) | (op_wdata & op_wmask); recalc(s, tm1); end
-                    4'd11: begin update(s, 1'b0, rs); s.tgr3 = (s.tgr3 & ~op_wmask) | (op_wdata & op_wmask); recalc(s, tm1); end
+                    4'd3: s.tier = op_wdata[7:0];
+                    4'd4: s.tsr = (op_wdata[7:0] & 8'h80) | (s.tsr & ~op_wdata[7:0] & 8'h7f);
+                    4'd5: begin s.tcnt = (s.tcnt & ~op_wmask) | (op_wdata & op_wmask); s.e = s.tcnt; s.u = 5'b0; end
+                    4'd8: s.tgr0 = (s.tgr0 & ~op_wmask) | (op_wdata & op_wmask);
+                    4'd9: s.tgr1 = (s.tgr1 & ~op_wmask) | (op_wdata & op_wmask);
+                    4'd10: s.tgr2 = (s.tgr2 & ~op_wmask) | (op_wdata & op_wmask);
+                    4'd11: s.tgr3 = (s.tgr3 & ~op_wmask) | (op_wdata & op_wmask);
                     default: ;
                 endcase
-                4'd2: begin
-                    logic [47:0] t;
-                    t = op_at_now ? now : tm1;
-                    if (s.ev != 48'd0 && t >= s.ev) begin
-                        update(s, s.ev == now, rs);
-                        recalc(s, s.ev);
-                    end
-                end
                 4'd3: begin
-                    update(s, 1'b0, rs);
-                    if (!op_enable && s.active) begin s.e = s.tcnt; s.u = 5'b0; end
-                    if (op_enable && !s.active) begin s.e = s.tcnt; s.u = 5'b0; end
+                    if (op_enable != s.active) begin s.e = s.tcnt; s.u = 5'b0; end
                     s.active = op_enable;
-                    recalc(s, tm1);
                 end
                 default: ;
             endcase
         end
+        if (do_rec) recalc(s, rec_cur);
         rdata = rd;
         raise = rs;
         req = op_valid && (op_kind == 4'd1 || op_kind == 4'd3) && s.active && s.ev != st.ev;
