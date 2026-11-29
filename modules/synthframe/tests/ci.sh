@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# synthframe's ROM-free tests, for CI (tests.yml runs every cores/*/tests/ci.sh and
-# modules/*/tests/ci.sh). Runs from any directory; exits non-zero if any test fails.
+# synthframe's ROM-free tests, for CI (tests.yml runs the cores/*/tests/ci.sh and
+# modules/*/tests/ci.sh scripts a change touches, picked by scripts/ci_select.py). Runs from any
+# directory; exits non-zero if any test fails.
 #
 #   modules/synthframe/tests/ci.sh
 #
