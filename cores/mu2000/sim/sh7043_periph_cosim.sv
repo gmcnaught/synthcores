@@ -77,7 +77,7 @@ module sh7043_periph_cosim (
     logic       s4_busy, p_busy;
     assign periph_busy = p_busy || s4_busy;
     mu2000_sci4 sci4 (
-        .clk, .rst_n, .now, .op_valid(s4_valid), .op_kind(s4_kind), .op_off(s4_off), .op_data(s4_data),
+        .clk, .rst_n, .op_valid(s4_valid), .op_kind(s4_kind), .op_off(s4_off), .op_data(s4_data),
         .rdata(s4_rdata), .irq(s4_irq), .irq_next(s4_irq_next), .tick, .timers_due(s4_due), .busy(s4_busy)
     );
     mu2000_board_io board (
@@ -85,7 +85,7 @@ module sh7043_periph_cosim (
         .keys(48'hffffffffffff), .rdata(brd_rdata), .leds(brd_leds), .d80(),
         .r_line(1'b0), .r_pos(5'd0), .r_row(3'd0), .r_code(), .r_cgbits(), .r_is_cg(), .r_cursor(), .lcd_on(), .lcd_4bit()
     );
-    sh7043_periph u (
+    sh7043_periph #(.MTU_FULL(3'b111)) u (
         .clk, .rst_n, .now, .tick, .x_op_valid, .x_op_kind, .x_op_at_now, .op_addr, .op_size8, .op_wdata, .op_wmask,
         .op_vec, .op_line, .op_state, .rdata, .rdata_q, .cmt_irq, .cmt_cu_after, .cmt_next_event, .mtu_raise0, .mtu_raise1,
         .mtu_raise3, .mtu_next_event, .intc_level, .intc_vector, .sci_raise0, .sci_raise1, .sci_txd, .sci_next_event0,
@@ -93,6 +93,6 @@ module sh7043_periph_cosim (
         .port_ext_e, .port_a_dr, .port_a_io, .port_e_dr, .port_e_io, .port_pfc, .bsc_cost, .bsc_n_refresh, .periph_busy(p_busy),
         .bsc_hold, .bsc_due(), .brf_valid(1'b0), .bq_valid, .bq_addr, .bq_size, .bq_wr, .bq_now(now), .bp_addr(32'h0), .bp_size(3'd4), .bsc_lb(),
         .hw_int, .sched_step, .sched_top, .sched_busy, .sched_event_time,
-        .irq_line({6'd0, s4_irq_next[3], |s4_irq_next[1:0]}), .irq_line_en(hw_int ? 8'h03 : 8'h00)
+        .irq_line({6'd0, s4_irq_next[3], |s4_irq_next[1:0]}), .irq_line_en(hw_int ? 8'h03 : 8'h00), .trim()
     );
 endmodule

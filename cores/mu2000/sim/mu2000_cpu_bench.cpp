@@ -135,6 +135,7 @@ int main(int argc, char **argv)
         "interrupt taken", "a unit's later clocks (busy)", "INTC settling", "refresh hold", "waiting for the BSC cost",
         "waiting for memory data", "memory port busy (new read)", "on-chip RAM read", "pacer (run low)", "other"};
     uint64_t prof[P_N] = {};
+    uint64_t n_trim = 0;              // operations a registers-only unit could not answer
     uint64_t cost_by[16][16] = {};
     uint64_t busy_by[9] = {};          // busy clocks by unit (several may be busy at once)
     uint64_t ops_by[8] = {};           // peripheral operations by kind
@@ -296,7 +297,12 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "unknown access near cycle %llu: %08x\n", (unsigned long long)top.now, unsigned(rp->mu2000_cpu__DOT__key_a));
             unknown_seen = true;
         }
+        if (rp->mu2000_cpu__DOT__p_trim) {
+            if (!n_trim) std::fprintf(stderr, "trimmed unit's operation near cycle %llu: %08x\n", (unsigned long long)top.now, unsigned(rp->mu2000_cpu__DOT__key_a));
+            n_trim++;
+        }
     }
+    std::fprintf(stderr, "trimmed units' operations: %llu\n", (unsigned long long)n_trim);
     std::fprintf(stderr, "mu2000_cpu_bench: %llu cycles in %llu clocks (%.3f a cycle), %llu device accesses compared, "
                  "%llu memory requests, %llu mismatches\n", (unsigned long long)top.now, (unsigned long long)clocks,
                  top.now ? double(clocks) / double(top.now) : 0.0, (unsigned long long)n_acc, (unsigned long long)n_mem,

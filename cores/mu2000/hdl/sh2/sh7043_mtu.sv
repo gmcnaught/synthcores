@@ -5,8 +5,11 @@
 // not built: the firmware never uses them (Y2 survey). Register operations are the reference's
 // handler calls: a byte op for an 8-bit register, a 16-bit op with a mask for a 16-bit one (the
 // bus side splits a word access to a pair of 8-bit registers into two byte ops, high byte first,
-// as the reference's map does).
-module sh7043_mtu (
+// as the reference's map does). FULL: per channel (0, 1, 3), the full channel or registers only
+// (sh7043_mtu_reg.sv, for a channel whose count the firmware never sees; trim flags otherwise).
+module sh7043_mtu #(
+    parameter logic [2:0] FULL = 3'b111
+) (
     input  logic        clk,
     input  logic        rst_n,
     input  logic [47:0] now,
@@ -22,7 +25,8 @@ module sh7043_mtu (
     output logic [5:0]  raise0, raise1, raise3,
     output logic [47:0] next_event,
     output logic        req,         // a channel's write asks for the CPU's internal_update
-    output logic        busy         // a channel's event recalculation is running
+    output logic        busy,        // a channel's event recalculation is running
+    output logic        trim         // a registers-only channel saw an operation it cannot answer
 );
     logic [7:0]  tstr, tsyr, toer, tocr, tgcr;
     logic [15:0] tcdr, tddr, tcnts, tcbr;
@@ -66,7 +70,8 @@ module sh7043_mtu (
     logic [15:0] rd [3];
     logic [47:0] ev [3];
     logic [5:0]  rs [3];
-    logic [2:0]  rq, bz;
+    logic [2:0]  rq, bz, tr;
+    assign trim = |tr;
     assign busy = |bz || |bz_d;
     genvar g;
     generate
@@ -77,15 +82,28 @@ module sh7043_mtu (
         localparam logic [3:0] C4 = g == 2 ? 4'd8 : 4'd15;
         localparam logic [3:0] C5 = g == 2 ? 4'd10 : 4'd15;
         localparam logic [3:0] C6 = g == 1 ? 4'd8 : 4'd15;
-        sh7043_mtu_ch #(.TGRS(TG), .TIER_MASK(TM), .IRQ_BASE(IB),
-                        .CT0(0), .CT1(2), .CT2(4), .CT3(6), .CT4(C4), .CT5(C5), .CT6(C6), .CT7(4'd15)) u (
-            .clk, .rst_n, .now, .tick,
-            .op_valid((chan_op && cr[5:4] == 2'(g)) || cu || tstr_w),
-            .op_kind(tstr_w ? 4'd3 : cu ? 4'd2 : {2'b00, op_kind}),
-            .op_at_now, .op_reg(cr[3:0]), .op_wdata, .op_wmask,
-            .op_enable(g == 0 ? tstr_n[0] : g == 1 ? tstr_n[1] : tstr_n[6]),
-            .rdata(rd[g]), .raise(rs[g]), .event_time(ev[g]), .req(rq[g]), .busy(bz[g])
-        );
+        if (FULL[g]) begin : f
+            sh7043_mtu_ch #(.TGRS(TG), .TIER_MASK(TM), .IRQ_BASE(IB),
+                            .CT0(0), .CT1(2), .CT2(4), .CT3(6), .CT4(C4), .CT5(C5), .CT6(C6), .CT7(4'd15)) u (
+                .clk, .rst_n, .now, .tick,
+                .op_valid((chan_op && cr[5:4] == 2'(g)) || cu || tstr_w),
+                .op_kind(tstr_w ? 4'd3 : cu ? 4'd2 : {2'b00, op_kind}),
+                .op_at_now, .op_reg(cr[3:0]), .op_wdata, .op_wmask,
+                .op_enable(g == 0 ? tstr_n[0] : g == 1 ? tstr_n[1] : tstr_n[6]),
+                .rdata(rd[g]), .raise(rs[g]), .event_time(ev[g]), .req(rq[g]), .busy(bz[g])
+            );
+            assign tr[g] = 1'b0;
+        end else begin : r
+            sh7043_mtu_reg #(.TIER_MASK(TM)) u (
+                .clk, .rst_n,
+                .op_valid((chan_op && cr[5:4] == 2'(g)) || cu || tstr_w),
+                .op_kind(tstr_w ? 4'd3 : cu ? 4'd2 : {2'b00, op_kind}),
+                .op_reg(cr[3:0]), .op_wdata, .op_wmask,
+                .op_enable(g == 0 ? tstr_n[0] : g == 1 ? tstr_n[1] : tstr_n[6]),
+                .rdata(rd[g]), .trim(tr[g])
+            );
+            assign rs[g] = 6'b0; assign ev[g] = 48'd0; assign rq[g] = 1'b0; assign bz[g] = 1'b0;
+        end
     end
     endgenerate
     assign req = |rq;

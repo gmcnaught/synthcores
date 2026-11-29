@@ -14,14 +14,16 @@
 //
 // Timers fire as the reference's machine timers do (with its co-simulation fix: an SCI4 access
 // counts from the CPU's cycle and ends the CPU's timeslice): at the top of the first cycle at or
-// after the expiry, earliest first, a step's next wait counted from its own expiry.
+// after the expiry, earliest first, a step's next wait counted from its own expiry. A timer is
+// kept as the cycles left to its expiry (rem = expiry - now, counted down by tick; zero or less
+// is due), so no absolute time is stored: a wait is at most 256 x 56 cycles and a due timer is
+// run within a few cycles.
 //
 // Operations, one per clock: 0 read (op_off), 1 write (op_off, op_data), 2 run the timers due by
 // now (one timer per clock; repeat while timers_due).
 module mu2000_sci4 (
     input  logic        clk,
     input  logic        rst_n,
-    input  logic [47:0] now,
     input  logic        op_valid,
     input  logic [1:0]  op_kind,
     input  logic [5:0]  op_off,
@@ -47,13 +49,13 @@ module mu2000_sci4 (
             if (op_valid) begin xr_kind <= op_kind; xr_off <= op_off; xr_data <= op_data; end
             if (xr_valid && xr_kind == 2'd0) rdata <= rd_c;
         end
-    localparam logic [47:0] NEVER = '1;
 
     typedef struct packed {
         logic [7:0]  enable, status, datamode, div, tdr, tsr, rdr;
         logic        tdr_full, tx_active, rdr_full, irq;
         logic [3:0]  tx_step;
-        logic [47:0] expire;
+        logic        armed;          // the timer runs
+        logic signed [16:0] rem;     // cycles to its expiry (due at zero or less)
     } ch_t;
 
     ch_t ch [4];
@@ -61,26 +63,28 @@ module mu2000_sci4 (
     logic [7:0] targets, targets_n;
 
     // CPU cycles of 16 x div SCI4 clocks (the reference's double conversion, truncated)
-    function automatic logic [47:0] full_wait(input logic [7:0] div);
+    function automatic logic signed [16:0] full_wait(input logic [7:0] div);
         logic [8:0] d;
-        logic [47:0] c;
+        logic signed [16:0] c;
         d = div == 8'd0 ? 9'd256 : {1'b0, div};
-        c = 48'(d) * 48'd56;
+        c = 17'(d) * 17'sd56;
         case (d)
-            9'd35, 9'd65, 9'd70, 9'd129, 9'd130, 9'd139, 9'd140, 9'd249, 9'd251: c = c - 48'd1;
+            9'd35, 9'd65, 9'd70, 9'd129, 9'd130, 9'd139, 9'd140, 9'd249, 9'd251: c = c - 17'sd1;
             default: ;
         endcase
         return c;
     endfunction
 
-    task automatic tx_start(inout ch_t c, input logic [47:0] base);
+    // base: the expiry's offset from now (0 for now, a timer's own rem for its expiry)
+    task automatic tx_start(inout ch_t c, input logic signed [16:0] base);
         c.tx_active = 1'b1;
         c.tsr = c.tdr;
         c.tdr_full = 1'b0;
         c.status = c.status | 8'h02;
         c.irq = 1'b1;
         c.tx_step = 4'd0;
-        c.expire = base + full_wait(c.div);
+        c.armed = 1'b1;
+        c.rem = base + full_wait(c.div);
     endtask
 
     // timers_due and the earliest due channel a clock ahead, from the state and the time after
@@ -96,14 +100,14 @@ module mu2000_sci4 (
         else begin
             tick_r <= tick;
             for (int k = 0; k < 2; k++) begin
-                logic [47:0] tn, best;
+                logic signed [16:0] best;
                 logic d;
                 logic [1:0] dc;
-                tn = now + 48'(k);
-                d = 1'b0; dc = 2'd0; best = NEVER;
+                d = 1'b0; dc = 2'd0; best = 17'sd0;
+                // due by now + k: rem <= k; the earliest is the smallest rem (the first on a tie)
                 for (int i = 0; i < 4; i++)
-                    if (ch[i].expire != NEVER && ch[i].expire <= tn && ch[i].expire < best) begin
-                        best = ch[i].expire; dc = 2'(i); d = 1'b1;
+                    if (ch[i].armed && ch[i].rem <= 17'(k) && (!d || ch[i].rem < best)) begin
+                        best = ch[i].rem; dc = 2'(i); d = 1'b1;
                     end
                 due_r[k] <= d;
                 due_ch_r[k] <= dc;
@@ -142,7 +146,7 @@ module mu2000_sci4 (
                         3'd3: rd = nx[c].datamode;
                         3'd5: begin                                    // reset_r
                             nx[c].status = 8'd0;
-                            nx[c].expire = NEVER;
+                            nx[c].armed = 1'b0;
                             nx[c].tx_active = 1'b0;
                             nx[c].tdr_full = 1'b0;
                             nx[c].irq = 1'b0;
@@ -163,7 +167,7 @@ module mu2000_sci4 (
                                         nx[c].tdr = xr_data;
                                         nx[c].tdr_full = 1'b1;
                                         if (nx[c].status == 8'd2) begin nx[c].status = 8'd0; nx[c].irq = 1'b0; end
-                                        if (!nx[c].tx_active && nx[c].enable[1]) tx_start(nx[c], now);
+                                        if (!nx[c].tx_active && nx[c].enable[1]) tx_start(nx[c], 17'sd0);
                                     end
                                 end
                             end
@@ -172,7 +176,7 @@ module mu2000_sci4 (
                                 old = nx[c].enable;
                                 nx[c].enable = xr_data;
                                 if (xr_data[1] && !old[1]) begin       // tx_enabled
-                                    if (nx[c].tdr_full) tx_start(nx[c], now);
+                                    if (nx[c].tdr_full) tx_start(nx[c], 17'sd0);
                                     else begin nx[c].status = nx[c].status | 8'h02; nx[c].irq = 1'b1; end
                                 end else if (!xr_data[1] && old[1]) begin
                                     if (nx[c].status == 8'd2) begin nx[c].status = 8'd0; nx[c].irq = 1'b0; end
@@ -184,13 +188,13 @@ module mu2000_sci4 (
                     end
                 end
                 2'd2: if (due_now) begin                              // tx_tick of the earliest due channel
-                    logic [47:0] base;
+                    logic signed [16:0] base;
                     logic [3:0] step;
-                    base = ch[due_ch].expire;
-                    nx[due_ch].expire = NEVER;
+                    base = ch[due_ch].rem;
+                    nx[due_ch].armed = 1'b0;
                     step = nx[due_ch].tx_step;
                     nx[due_ch].tx_step = step + 4'd1;
-                    if (step < 4'd9) nx[due_ch].expire = base + full_wait(nx[due_ch].div);
+                    if (step < 4'd9) begin nx[due_ch].armed = 1'b1; nx[due_ch].rem = base + full_wait(nx[due_ch].div); end
                     else if (nx[due_ch].enable[1] && nx[due_ch].tdr_full) tx_start(nx[due_ch], base);
                     else nx[due_ch].tx_active = 1'b0;
                 end
@@ -198,14 +202,13 @@ module mu2000_sci4 (
             endcase
         end
         rd_c = rd;
+        // time moves on after this clock: the timers count down
+        if (tick) for (int i = 0; i < 4; i++) if (nx[i].armed) nx[i].rem = nx[i].rem - 17'sd1;
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            for (int i = 0; i < 4; i++) begin
-                ch[i] <= '0;
-                ch[i].expire <= NEVER;
-            end
+            for (int i = 0; i < 4; i++) ch[i] <= '0;
             targets <= 8'h00;
         end else begin
             for (int i = 0; i < 4; i++) ch[i] <= nx[i];
