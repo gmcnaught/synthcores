@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SWP30 HDL bench (milestone Y3): hdl/swp30 against the reference (ref/swp30, S-MU2000's model),
 // sample by sample, on a stimulus (tools/swp30_stimgen.py).
-//   swp30_bench WAVE STIM [--wlat N] [--rlat N] [--rbusy] [--sintab FILE] [--meg-skip] [--vcheck]
+//   swp30_bench WAVE STIM [--wlat N] [--rlat N] [--rgap N] [--rbusy] [--sintab FILE] [--meg-skip] [--vcheck]
 //               [--quiet] [--profile]
 // Checks every sample's 64 voice outputs and 32 mixer outputs, every read, the number of wave
 // words read, and with --vcheck every voice record (hdl/swp30/swp30_pkg.sv voice_t) after every
 // sample. --profile prints the clocks the voice stage (C) spends per state. Wave memory: a request
 // may come every clock; each is answered, in order, --wlat clocks after it is seen (default 2).
 // Reverb RAM (the MEG): reads take the data at the request and answer in order --rlat clocks
-// later (default 2); --rbusy refuses requests on some clocks. Sine table: S-MU2000's stand-in
+// later (default 2); --rbusy refuses requests on some clocks; --rgap N takes a request only every
+// N clocks (synthframe_mem_ddr3 takes one command every two). A word whose bit is set in the HDL's
+// cleared-word bitmap (LAZY_CLEAR) counts as 0 when the reverb RAM is compared. No sample for
+// 200,000 clocks prints the MEG's state and fails; PF_STATS=1 prints how many reads S4 took from
+// the prefetch queue and how many it requested itself. Sine table: S-MU2000's stand-in
 // unless --sintab names the 64 KB table; answered the clock after. The reference runs with its
 // quiet-region skipping off (SMU2000_MEG_SKIP=0) unless --meg-skip. --vcheck also checks the MEG:
 // m, r, t, p, the flags, the index registers, the memory write value and the LFO counters after
@@ -33,7 +37,7 @@ template<typename W> static uint64_t bits(const W &w, int lsb, int width) {
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s WAVE STIM [--wlat N] [--vcheck] [--quiet]\n", argv[0]); return 2; }
-    int wlat = 2, rlat = 2;
+    int wlat = 2, rlat = 2, rgap = 1;
     bool rbusy = false, megskip = false;
     int megtrace = -1;    // with the MEG_TRACE build: steps of samples N, N+1 (counter after the mixer) on both sides
     const char *stfile = nullptr;
@@ -47,6 +51,7 @@ int main(int argc, char **argv) {
         else if (a == "--quiet") quiet = true;
         else if (a == "--profile") prof = true;
         else if (a == "--rlat" && i + 1 < argc) rlat = atoi(argv[++i]);
+        else if (a == "--rgap" && i + 1 < argc) rgap = atoi(argv[++i]);
         else if (a == "--rbusy") rbusy = true;
         else if (a == "--sintab" && i + 1 < argc) stfile = argv[++i];
         else if (a == "--meg-skip") megskip = true;
@@ -95,6 +100,8 @@ int main(int argc, char **argv) {
         }
     };
 
+    // the HDL's cleared-word bitmap (swp30_meg.sv, LAZY_CLEAR): a word whose bit is set reads 0
+#define BMC(i) &h->rootp->swp30__DOT__meg__DOT__g_bm__DOT__g_col__BRA__##i##__KET____DOT__ram
     int total_bits = 0;
     for (auto &fd : VFIELDS) total_bits += fd.width;
 
@@ -103,9 +110,13 @@ int main(int argc, char **argv) {
     h->rst = 1; h->cmd_valid = 0; h->wv_ack = 0; h->rv_ack = 0; h->rv_ready = 1; h->st_ack = 0;
     for (int i = 0; i < 4; i++) { h->clk = 0; h->eval(); h->clk = 1; h->eval(); }
     h->rst = 0;
+    const std::remove_reference_t<decltype(*BMC(0))> *bmcol[32] = {
+        BMC(0), BMC(1), BMC(2), BMC(3), BMC(4), BMC(5), BMC(6), BMC(7), BMC(8), BMC(9), BMC(10), BMC(11), BMC(12), BMC(13), BMC(14), BMC(15),
+        BMC(16), BMC(17), BMC(18), BMC(19), BMC(20), BMC(21), BMC(22), BMC(23), BMC(24), BMC(25), BMC(26), BMC(27), BMC(28), BMC(29), BMC(30), BMC(31)};
+    auto hdl_rv = [&](size_t a) -> uint16_t { return (*bmcol[a & 31])[a >> 5] ? 0 : rvram[a]; };
 
     size_t ci = 0, nread = 0;
-    uint64_t nsmp = 0, clk = 0, last_clk = 0, sum_clk = 0, max_clk = 0;
+    uint64_t nsmp = 0, clk = 0, last_clk = 0, sum_clk = 0, max_clk = 0, last_smp_clk = 0, pf_hit = 0, pf_direct = 0, pf_stall = 0;
     uint64_t wreads = 0, wsum = 0, wmax = 0, wbad = 0;
     std::deque<std::pair<uint64_t, uint32_t>> wq;   // (due clock, word address)
     uint64_t wq_max = 0;
@@ -142,7 +153,7 @@ int main(int argc, char **argv) {
         h->rv_ack = 0;
         if (!rq.empty() && rq.front().first <= clk) { h->rv_rdata = rq.front().second; h->rv_ack = 1; rq.pop_front(); }
         lcg = lcg * 6364136223846793005ull + 1442695040888963407ull;
-        h->rv_ready = !(rbusy && ((lcg >> 33) % 5 == 0));
+        h->rv_ready = !(rbusy && ((lcg >> 33) % 5 == 0)) && clk % uint64_t(std::max(rgap, 1)) == 0;
         h->eval();
         if (h->rv_req && h->rv_ready) {
             rv_acc++;
@@ -181,6 +192,29 @@ int main(int argc, char **argv) {
             }
             ci++;
         }
+        if (getenv("PF_STATS")) {   // prefetch counters (debug)
+            auto *R = h->rootp;
+            if (R->swp30__DOT__meg__DOT__rs == 3 && R->swp30__DOT__meg__DOT__adv && R->swp30__DOT__meg__DOT__v4) {
+                if (R->swp30__DOT__meg__DOT__s4_hit) pf_hit++;
+                else if (R->swp30__DOT__meg__DOT__s4_rv_req && !R->swp30__DOT__meg__DOT__s4_rv_we) pf_direct++;
+            }
+            if (R->swp30__DOT__meg__DOT__rs == 3 && !R->swp30__DOT__meg__DOT__adv) {
+                if (R->swp30__DOT__meg__DOT__memr[0] || 1) pf_stall++;
+            }
+        }
+        if (h->smp_valid) last_smp_clk = clk;
+        if (clk - last_smp_clk == 200000) {   // no sample for 200,000 clocks: dump the MEG's state
+            auto *R = h->rootp;
+            fprintf(stderr, "stall at clock %llu after %llu samples: st %u meg rs %u as %u bm_init %u lact %u v4 %u pc4 %u adv %u "
+                    "rd_issued %u rd_back %u pq_n %u l2v %u sbn %u lexp %u ncom %u run_pend %u\n",
+                    (unsigned long long)clk, (unsigned long long)nsmp, R->swp30__DOT__st, R->swp30__DOT__meg__DOT__rs,
+                    R->swp30__DOT__meg__DOT__as_, R->swp30__DOT__meg__DOT__bm_init, R->swp30__DOT__meg__DOT__lact,
+                    R->swp30__DOT__meg__DOT__v4, R->swp30__DOT__meg__DOT__pc4, R->swp30__DOT__meg__DOT__adv,
+                    R->swp30__DOT__meg__DOT__rd_issued, R->swp30__DOT__meg__DOT__rd_back, R->swp30__DOT__meg__DOT__pq_n,
+                    R->swp30__DOT__meg__DOT__l2v, R->swp30__DOT__meg__DOT__sbn, R->swp30__DOT__meg__DOT__lexp,
+                    R->swp30__DOT__meg__DOT__ncom, R->swp30__DOT__meg__DOT__run_pend);
+            fail("stalled");
+        }
         if (h->smp_valid) {
             ref_upto(nsmp);
             uint64_t w0 = WS::s_dword_reads;
@@ -216,7 +250,7 @@ int main(int argc, char **argv) {
             if ((vchk && (nsmp & 4095) == 4095) || nsmp + 1 == total) {
                 auto &rr = swp30_probe::reverb_ram(ref->dev);
                 for (size_t i = 0; i < rvram.size(); i++)
-                    if (rvram[i] != rr[i]) { fail("after sample %llu: reverb RAM %05zx HDL %04x, reference %04x", (unsigned long long)nsmp, i, rvram[i], rr[i]); break; }
+                    if (hdl_rv(i) != rr[i]) { fail("after sample %llu: reverb RAM %05zx HDL %04x, reference %04x", (unsigned long long)nsmp, i, hdl_rv(i), rr[i]); break; }
             }
             if (vchk) {
                 for (int c = 0; c < 64; c++) {
@@ -270,6 +304,8 @@ int main(int argc, char **argv) {
            nsmp ? double(meg_sum) / double(nsmp) : 0.0, (unsigned long long)meg_max, nsmp ? double(megst) / double(nsmp) : 0.0,
            nsmp ? double(wsum) / double(nsmp) : 0.0, (unsigned long long)wmax,
            nsmp ? double(rv_sum) / double(nsmp) : 0.0, (unsigned long long)rv_max, (unsigned long long)rv_stall);
+    if (getenv("PF_STATS")) printf("prefetch: S4 took %llu reads from the queue, requested %llu itself; MEG stalled %llu clocks\n",
+                                   (unsigned long long)pf_hit, (unsigned long long)pf_direct, (unsigned long long)pf_stall);
     delete h;
     return ok ? 0 : 1;
 }

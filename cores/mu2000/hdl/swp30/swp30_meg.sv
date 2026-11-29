@@ -28,12 +28,33 @@
 //
 // Reverb RAM: 256 K x 16 at word address rv_addr. A request is taken in a clock with rv_req and
 // rv_ready; read data comes back in request order on rv_ack. Register accesses (CPU) use the same
-// port between samples.
-module swp30_meg (
+// port between samples. The memory must keep request order (a read sees every write requested
+// before it) and answer a read 2 or more clocks after its request (the bitmap stage below).
+//
+// Read prefetch (so a slow memory, such as DDR3 behind the MiSTer's arbiter, costs little): a
+// lookahead walks the program ahead of S4, one step a clock, from the start of the sample (R_PRE),
+// and requests each read whose address is already fixed (in stages, for timing: the copies, a
+// two-entry buffer, L1 making the address, L2 requesting): the offset, the map, the enables and the
+// sample counter are fixed for the sample; the index registers are, once every index-writing step
+// at or before step - 3 has passed S4 (iwq holds the index writers the lookahead has passed and S4
+// not yet). The requests wait in a queue (PFQ entries, in step order) with their data; S4 takes
+// the head for its step instead of requesting (a skipped step drops it). A write S4 makes goes,
+// the clock after, into every queued entry for the same address (the entries are all for later
+// steps), so a read requested before the write still returns what the reference reads.
+//
+// LAZY_CLEAR: a region clear (register 80F) does not write the memory. A bitmap holds one bit a
+// word, set by the clear (32 words a clock) and after reset (all words, 8,192 clocks, as the
+// reference's RAM starts at 0; a sample or register access waits for it), cleared by any write; a
+// read of a word whose bit is set returns 0 (the cleared value). So a clear of 128 K words takes
+// 4,096 clocks instead of 131,072 memory writes.
+module swp30_meg #(
+    parameter int PFQ = 16,          // prefetch queue entries
+    parameter bit LAZY_CLEAR = 1
+) (
     input  logic        clk,
     input  logic        rst,
 
-    // register access between samples (ra_valid held until ra_done)
+    // register access between samples (ra_valid a pulse; ra_we, ra_addr, ra_wdata held until ra_done)
     input  logic        ra_valid,
     input  logic        ra_we,
     input  logic [11:0] ra_addr,
@@ -162,6 +183,24 @@ module swp30_meg (
         if (owe) oram[owa] <= owd;
     end
 
+    // the lookahead's copies: the step's index-write bit (o[62], word 0) and memory fields
+    // (o[37:33], word 1: memop, table, useidx2, useidx), and the offsets
+    logic [8:0]  la_ra;              // lookahead read address
+    logic        dsa_ram [512];
+    logic [4:0]  dsb_ram [512];
+    logic [15:0] oram2 [128];
+    logic        dsa_q;
+    logic [4:0]  dsb_q;
+    logic [15:0] o2q;
+    always_ff @(posedge clk) begin
+        dsa_q <= dsa_ram[la_ra];
+        dsb_q <= dsb_ram[la_ra];
+        o2q <= oram2[7'(la_ra / 9'd3)];
+        if (pwe[0]) dsa_ram[pwa] <= pwd[14];
+        if (pwe[1]) dsb_ram[pwa] <= pwd[5:1];
+        if (owe) oram2[owa] <= owd;
+    end
+
     logic [31:0] mram [64];
     logic [31:0] rram [128];
     logic [5:0]  mra_a, mwa_a;
@@ -235,6 +274,37 @@ module swp30_meg (
     logic [31:0] idx_val [3], ix2_val [3];
     logic [7:0]  rd_issued, rd_back; // reads requested, answered (all reads, CPU's too)
 
+    // lookahead and prefetch queue
+    localparam int PQB = $clog2(PFQ);
+    logic        lact;               // the lookahead runs (R_PRE, R_EXEC)
+    logic [8:0]  la;                 // the step the copies read
+    logic [8:0]  ncom;               // steps S4 has finished this sample
+    logic [1:0]  ncom_m3;            // ncom mod 3
+    logic [8:0]  lskip;              // index-dependent reads wait until ncom reaches it (steps
+                                     // the lookahead passed without looking)
+    logic [8:0]  iwq [8];            // index-writing steps passed by the lookahead, not by S4
+    logic [2:0]  iwq_h, iwq_t;
+    logic [3:0]  iwq_n;
+    logic        pq_v [PFQ], pq_pend [PFQ];
+    logic [8:0]  pq_step [PFQ];
+    logic [17:0] pq_addr [PFQ];
+    logic [7:0]  pq_seq [PFQ];
+    logic [15:0] pq_raw [PFQ];
+    logic [PQB-1:0] pq_h, pq_t;
+    logic [PQB:0]   pq_n;
+    // a read's cleared bit (LAZY_CLEAR), by sequence number
+    logic        zq [32];
+    logic        zc_v;               // a read was requested last clock (zc_seq, zc_col)
+    logic [7:0]  zc_seq;
+    logic [4:0]  zc_col;
+    wire  [31:0] bm_q;               // the bitmap row of last clock's request
+    logic        rd_zero;            // the read answered now reads a cleared word
+    logic [15:0] rv_rd;              // the answered word, 0 for a cleared word
+    logic        bm_init;            // the bitmap is being set after reset (row bm_ia)
+    logic [12:0] bm_ia;
+    logic        run_pend;           // a run that came during it
+    logic        ra_pend;            // a register access that came during it
+
     // ---------------------------------------------------------------- pipeline registers
     typedef struct packed {
         logic [5:0] sm, dm; logic [6:0] sr, dr; logic [2:0] t;
@@ -297,7 +367,7 @@ module swp30_meg (
     logic [18:0] clr_a, clr_end;
 
     // S4 combinational
-    logic        s4_stall;
+    logic        s4_stall, s4_hit;
     logic        s4_rv_req, s4_rv_we;
     logic [17:0] s4_rv_addr;
     logic [15:0] s4_rv_wdata;
@@ -400,12 +470,13 @@ module swp30_meg (
         if (memw_act[k2]) rw_n = memw_val[k2];
         if (memr[k2].act) begin rr_n = memr[k2]; rr_n.act = 0; end
         // a read answered this clock
-        if (rv_ack && rr_n.pend && rr_n.seq == rd_back) begin rr_n.pend = 0; rr_n.data = revram_decode(rv_rdata); end
+        if (rv_ack && rr_n.pend && rr_n.seq == rd_back) begin rr_n.pend = 0; rr_n.data = revram_decode(rv_rd); end
 
         ndraw = 0;
         dme = 0; dre = 0; dmv = 0; drv = 0;
         s4_stall = 0;
         s4_rv_req = 0; s4_rv_we = 0; s4_rv_addr = 0; s4_rv_wdata = 0;
+        s4_hit = 0;
         if (v4 && doit4) begin
             if (d4.dm != 0) begin
                 dme = 1;
@@ -443,6 +514,11 @@ module swp30_meg (
                 s4_rv_addr = 18'((off & mask) + base);
                 s4_rv_wdata = revram_encode(rw_n);
             end
+            // a read the lookahead made: take it from the queue
+            if (s4_rv_req && !s4_rv_we && pq_n != 0 && pq_step[pq_h] == pc4) begin
+                s4_hit = 1;
+                s4_rv_req = 0;
+            end
             if (s4_rv_req && !rv_ready) s4_stall = 1;
         end
         seed_n = ndraw == 0 ? seed : ndraw == 1 ? seed1 : seed2;
@@ -458,20 +534,150 @@ module swp30_meg (
         end
     end
 
-    // the reverb RAM port: S4, or the register access, or the clear
+    // ---------------------------------------------------------------- lookahead
+    // R0: the copies read step la (a register); q holds step qs the clock after. A two-entry
+    // buffer takes q when q is the step it expects (lexp) and it has room; otherwise la goes back
+    // to lexp. L1 is the buffer's head (step la1): a step S4 reaches within two clocks is
+    // dropped, a step with no access passes, a read moves to L2 once its address is fixed and L2
+    // is free (L1 makes the address into L2's register). L2 requests it when the port is free.
+    logic        l1v, l_go, l_load2, l_behind, l_req, l_accept, l_jump;
+    logic [8:0]  la1;
+    logic [17:0] l1_addr;
+    logic        l1_a;
+    logic [4:0]  l1_b;
+    logic [8:0]  qs;
+    logic        qv;
+    logic [8:0]  lexp;
+    logic        sbh;                // buffer head
+    logic [1:0]  sbn;
+    logic [8:0]  sbs [2];
+    logic        sba [2];
+    logic [4:0]  sbb [2];
+    logic [15:0] sbo [2];
+    logic [4:0]  sbk [2];            // step / 12: the region table's key
+    logic [2:0]  rgt [32];           // region of each 12 steps (map is fixed for a sample)
+    logic        l2v;
+    logic [8:0]  l2s;
+    logic [17:0] l2a;
+    assign la_ra = la;
+    always_comb begin
+        logic [31:0] ri_e, ri2_e, off, mask, base;
+        logic [2:0]  rg;
+        logic [1:0]  mo, kk;
+        logic [15:0] l1_o;
+        logic        acc, dep, port_ok, l2_behind;
+        // the index registers as a step past every pending slot sees them (slots of steps
+        // ncom-3 .. ncom-1, oldest first)
+        off = 0; mask = 0; base = 0;
+        ri_e = ram_index; ri2_e = ram_index2;
+        kk = ncom_m3;
+        for (int j = 0; j < 3; j++) begin
+            if (idx_act[kk]) ri_e = idx_val[kk];
+            if (ix2_act[kk]) ri2_e = ix2_val[kk];
+            kk = kk == 2'd2 ? 2'd0 : kk + 1;
+        end
+        l1v = sbn != 0;
+        la1 = sbs[sbh]; l1_a = sba[sbh]; l1_b = sbb[sbh]; l1_o = sbo[sbh];
+        rg = rgt[sbk[sbh]];
+        mo = l1_b[4:3];
+        acc = mo >= 2'd2 && (l1_b[2] || !revram_enable[{1'b0, rg}]);
+        if (l1_b[2])
+            l1_addr = 18'(32'(l1_o) + (l1_b[0] ? ri_e : 0) + (l1_b[1] ? ri2_e : 0) + (mo == 2'd3 ? 32'd1 : 32'd0));
+        else begin
+            off = 32'(l1_o) + (l1_b[0] ? ri_e : 0) + (l1_b[1] ? ri2_e : 0) - scount + (mo == 2'd3 ? 32'd1 : 32'd0);
+            mask = (32'd1 << (5'd10 + 5'(map[rg][10:8]))) - 32'd1;
+            base = {14'd0, map[rg][7:0], 10'd0};
+            l1_addr = 18'((off & mask) + base);
+        end
+        // a step S4 reaches in under two clocks is left to S4
+        l_behind = {1'b0, la1} < {1'b0, ncom} + 10'd2;
+        l2_behind = {1'b0, l2s} < {1'b0, ncom} + 10'd2;
+        // an index-dependent read waits for every index writer at or before la1 - 3
+        dep = (l1_b[0] || l1_b[1]) &&
+              ((iwq_n != 0 && {1'b0, iwq[iwq_h]} + 10'd3 <= {1'b0, la1}) || ncom < lskip);
+        port_ok = (rs == R_EXEC && !(s4_rv_req && adv)) || (rs == R_PRE && as_ == A_IDLE);
+        l_req = lact && l2v && !l2_behind && pq_n < (PQB + 1)'(PFQ) && port_ok;
+        // L2 takes the next read in the clock it requests (or drops) the one it holds
+        l_go = 0; l_load2 = 0;
+        if (lact && l1v) begin
+            if (l_behind) l_go = 1;
+            else if (l1_a && iwq_n == 4'd8) l_go = 0;
+            else if (!acc) l_go = 1;
+            else if ((!l2v || (l_req && rv_ready) || l2_behind) && !dep) begin l_go = 1; l_load2 = 1; end
+        end
+        l_jump = lact && {1'b0, lexp} < {1'b0, ncom} + 10'd2;
+        l_accept = lact && !l_jump && qv && qs == lexp && sbn <= 2'd1;
+    end
+
+    logic iwq_push, iwq_pop, pq_push, pq_pop;
+    always_comb begin
+        logic s4c;
+        s4c = rs == R_EXEC && adv && v4;
+        iwq_push = l_go && !l_behind && l1_a;
+        iwq_pop = s4c && iwq_n != 0 && iwq[iwq_h] == pc4;
+        pq_push = l_req && rv_ready;
+        pq_pop = s4c && pq_n != 0 && pq_step[pq_h] == pc4;
+    end
+
+    // the reverb RAM port: S4, the lookahead, or the register access, or the clear
     always_comb begin
         rv_req = 0; rv_we = 0; rv_addr = 0; rv_wdata = 0;
-        if (rs == R_EXEC) begin
-            rv_req = s4_rv_req && adv; rv_we = s4_rv_we; rv_addr = s4_rv_addr; rv_wdata = s4_rv_wdata;
+        if (rs == R_EXEC && s4_rv_req && adv) begin
+            rv_req = 1; rv_we = s4_rv_we; rv_addr = s4_rv_addr; rv_wdata = s4_rv_wdata;
+        end else if (l_req) begin
+            rv_req = 1; rv_addr = l2a;
+        end else if (rs == R_EXEC) begin
+            rv_addr = s4_rv_addr;
         end else if (as_ == A_RVR) begin
             rv_req = 1; rv_addr = revram_adr[17:0];
         end else if (as_ == A_RVW) begin
             rv_req = 1; rv_we = 1; rv_addr = revram_adr[17:0];
             rv_wdata = revram_encode(32'($signed(revram_data) >>> 8));
-        end else if (as_ == A_CLR) begin
+        end else if (as_ == A_CLR && !LAZY_CLEAR) begin
             rv_req = clr_a < clr_end; rv_we = 1; rv_addr = clr_a[17:0]; rv_wdata = 0;
         end
     end
+
+    // ---------------------------------------------------------------- cleared-word bitmap
+    // A request is registered (br_*) and meets the bitmap the clock after: a write clears its
+    // word's bit, a read reads its row, which comes back the clock after that with zc_* (so
+    // the memory must answer a read 2 clocks or more after its request).
+    logic        br_v, br_we;
+    logic [17:0] br_a;
+    logic [7:0]  br_seq;
+    logic [31:0] bm_wcol;
+    logic [12:0] bm_wrow;
+    logic        bm_wval;
+    always_comb begin
+        bm_wcol = 0; bm_wrow = br_a[17:5]; bm_wval = 0;
+        if (br_v && br_we) bm_wcol = 32'd1 << br_a[4:0];
+        if (as_ == A_CLR && clr_a < clr_end) begin bm_wcol = '1; bm_wrow = clr_a[17:5]; bm_wval = 1; end
+        if (bm_init) begin bm_wcol = '1; bm_wrow = bm_ia; bm_wval = 1; end
+    end
+    generate
+        if (LAZY_CLEAR) begin : g_bm
+            for (gk = 0; gk < 32; gk++) begin : g_col
+                logic ram [8192];
+                logic q;
+                always_ff @(posedge clk) begin
+                    q <= ram[br_a[17:5]];
+                    if (bm_wcol[gk]) ram[bm_wrow] <= bm_wval;
+                end
+                assign bm_q[gk] = q;
+            end
+        end else begin : g_nobm
+            assign bm_q = '0;
+        end
+    endgenerate
+    always_comb begin
+        rd_zero = LAZY_CLEAR && ((zc_v && zc_seq == rd_back) ? bm_q[zc_col] : zq[rd_back[4:0]]);
+        rv_rd = rd_zero ? 16'h0 : rv_rdata;
+    end
+
+    // a write S4 made last clock, for the queued reads of the same word
+    logic        fw_v;
+    logic [17:0] fw_a;
+    logic [15:0] fw_d;
 
     // RAM ports
     always_comb begin
@@ -504,18 +710,31 @@ module swp30_meg (
         mwe_a <= 0;
         rwe_a <= 0;
 
-        // a read answered: fill the slot or register waiting for it
+        // a read answered: fill the slot, register or queue entry waiting for it
         if (rv_ack) begin
             rd_back <= rd_back + 1;
             for (int k = 0; k < 2; k++)
                 if (memr[k].act && memr[k].pend && memr[k].seq == rd_back) begin
-                    memr[k].pend <= 0; memr[k].data <= revram_decode(rv_rdata);
+                    memr[k].pend <= 0; memr[k].data <= revram_decode(rv_rd);
                 end
             if (ram_read.pend && ram_read.seq == rd_back) begin
-                ram_read.pend <= 0; ram_read.data <= revram_decode(rv_rdata);
+                ram_read.pend <= 0; ram_read.data <= revram_decode(rv_rd);
             end
+            for (int k = 0; k < PFQ; k++)
+                if (pq_v[k] && pq_pend[k] && pq_seq[k] == rd_back) begin pq_pend[k] <= 0; pq_raw[k] <= rv_rd; end
         end
         if (rv_req && rv_ready && !rv_we) rd_issued <= rd_issued + 1;
+        // the bitmap stage: a request meets the bitmap the clock after; a read's cleared bit
+        // comes back the clock after that and is kept by sequence number
+        br_v <= rv_req && rv_ready; br_we <= rv_we; br_a <= rv_addr; br_seq <= rd_issued;
+        zc_v <= br_v && !br_we; zc_seq <= br_seq; zc_col <= br_a[4:0];
+        if (zc_v) zq[zc_seq[4:0]] <= bm_q[zc_col];
+        // a write S4 made last clock goes into the queued reads of the same word (all for later
+        // steps; a read requested after the write sees it in the memory)
+        fw_v <= rs == R_EXEC && rv_req && rv_ready && rv_we; fw_a <= rv_addr; fw_d <= rv_wdata;
+        if (fw_v)
+            for (int k = 0; k < PFQ; k++)
+                if (pq_v[k] && pq_addr[k] == fw_a) begin pq_pend[k] <= 0; pq_raw[k] <= fw_d; end
 
         if (rst) begin
             rs <= R_IDLE; as_ <= A_IDLE;
@@ -533,10 +752,16 @@ module swp30_meg (
             prg_adr <= 0; revram_enable <= 0; revram_adr <= 0; revram_data <= 0;
             rd_issued <= 0; rd_back <= 0;
             w5m <= 0; w5r <= 0;
+            lact <= 0; la <= 0; lexp <= 0; qv <= 0; sbn <= 0; sbh <= 0; l2v <= 0; ncom <= 0; ncom_m3 <= 0; lskip <= 0;
+            br_v <= 0; zc_v <= 0; fw_v <= 0;
+            bm_init <= LAZY_CLEAR; bm_ia <= 0; run_pend <= 0; ra_pend <= 0;
+            iwq_h <= 0; iwq_t <= 0; iwq_n <= 0;
+            pq_h <= 0; pq_t <= 0; pq_n <= 0;
+            for (int k = 0; k < PFQ; k++) begin pq_v[k] <= 0; pq_pend[k] <= 0; end
         end else begin
             // ================================================== register access (between samples)
             case (as_)
-                A_IDLE: if (ra_valid && rs == R_IDLE) begin
+                A_IDLE: if ((ra_valid || ra_pend) && rs == R_IDLE && !bm_init) begin
                     logic [5:0] sl;
                     logic [5:0] ch;
                     sl = ra_addr[5:0]; ch = ra_addr[11:6];
@@ -600,7 +825,7 @@ module swp30_meg (
                 A_RVR: if (rv_ready) begin a_seq <= rd_issued; as_ <= A_RVA; end
                 A_RVA: if (rv_ack && rd_back == a_seq) begin
                     logic [31:0] v;
-                    v = revram_decode(rv_rdata) << 8;
+                    v = revram_decode(rv_rd) << 8;
                     revram_data <= v; ra_rdata <= v[31:16];
                     as_ <= A_DONE;
                 end
@@ -620,18 +845,23 @@ module swp30_meg (
                         clr_j <= clr_j + 1;
                     end
                 end
-                A_CLR: if (clr_a >= clr_end) as_ <= A_CLRN; else if (rv_ready) clr_a <= clr_a + 1;
+                A_CLR: if (clr_a >= clr_end) as_ <= A_CLRN;
+                       else if (LAZY_CLEAR) clr_a <= clr_a + 19'd32;  // one bitmap row (32 words) a clock
+                       else if (rv_ready) clr_a <= clr_a + 1;
                 A_DONE: begin ra_done <= 1; as_ <= A_IDLE; end
                 default: as_ <= A_IDLE;
             endcase
 
             // ================================================== a sample
             case (rs)
-                R_IDLE: if (run) begin
+                R_IDLE: if ((run || run_pend) && !bm_init) begin
+                    run_pend <= 0;
                     for (int i = 0; i < 24; i++) lfo_cnt[i] <= (lfo_cnt[i] + 22'(lfo_inc[i]));
                     seed <= seed_in; seed1 <= rand_next(seed_in); seed2 <= rand_next2(seed_in);
                     si <= 0; li <= 0; lr <= 0;
                     rs <= R_PRE;
+                    lact <= 1; la <= 0; lexp <= 0; sbn <= 0; l2v <= 0; ncom <= 0; ncom_m3 <= 0; lskip <= 0;
+                    for (int k = 0; k < 32; k++) rgt[k] <= region_of(9'(k * 12));
                 end
                 R_PRE: begin
                     // the sends to m20-m2F, one a clock; the LFO values meanwhile
@@ -727,6 +957,16 @@ module swp30_meg (
                                 if (!s4_rv_we) begin
                                     memr[k2].act <= 1; memr[k2].pend <= 1; memr[k2].seq <= rd_issued; memr[k2].data <= 0;
                                 end
+                            end else if (s4_hit) begin
+                                // the lookahead's read: its data, or its sequence number if still out
+                                memr[k2].act <= 1; memr[k2].seq <= pq_seq[pq_h];
+                                if (fw_v && fw_a == pq_addr[pq_h]) begin
+                                    memr[k2].pend <= 0; memr[k2].data <= revram_decode(fw_d);
+                                end else if (pq_pend[pq_h] && rv_ack && pq_seq[pq_h] == rd_back) begin
+                                    memr[k2].pend <= 0; memr[k2].data <= revram_decode(rv_rd);
+                                end else begin
+                                    memr[k2].pend <= pq_pend[pq_h]; memr[k2].data <= revram_decode(pq_raw[pq_h]);
+                                end
                             end else if (d4.memop >= 2'd2 && revram_enable[{1'b0, reg4}] && !d4.table_)
                                 begin memr[k2].act <= 1; memr[k2].pend <= 0; memr[k2].seq <= 0; memr[k2].data <= 0; end
                         end else begin
@@ -740,12 +980,15 @@ module swp30_meg (
                             $display("%0d %03x p=%0d m%02x=%0d r%02x=%0d t%0d=%0d", scount, pc4, p4, d4.sm, mop4, d4.sr, rop4, d4.t,
                                      $signed(tr[d4.t]));
 `endif
+                        ncom <= ncom + 1;
+                        ncom_m3 <= ncom_m3 == 2'd2 ? 2'd0 : ncom_m3 + 1;
                         if (pc4 == 9'd383) rs <= R_FLUSH;
                     end
                 end
                 R_FLUSH: begin
                     // the index slots of steps 381-383, oldest first (meg_state::flush_writes)
                     logic [31:0] a, b;
+                    lact <= 0;
                     a = ram_index; b = ram_index2;
                     for (int i = 0; i < 3; i++) begin
                         if (idx_act[i]) a = idx_val[i];
@@ -760,6 +1003,47 @@ module swp30_meg (
                 end
                 default: rs <= R_IDLE;
             endcase
+
+            if (bm_init) begin bm_ia <= bm_ia + 1; if (bm_ia == 13'h1fff) bm_init <= 0; end
+            if (run && !(rs == R_IDLE && !bm_init)) run_pend <= 1;
+            if (as_ == A_IDLE && rs == R_IDLE && !bm_init) ra_pend <= 0;
+            else if (ra_valid) ra_pend <= 1;
+
+            // ================================================== lookahead, queues
+            qs <= la; qv <= lact && la < 9'd384;
+            if (lact) begin
+                if (l_jump) begin
+                    // every step the buffer holds or expects is one S4 reaches within two clocks
+                    lexp <= ncom + 9'd2; la <= ncom + 9'd2; sbn <= 0;
+                    if (ncom + 9'd2 > lskip) lskip <= ncom + 9'd2;
+                end else begin
+                    if (l_accept) begin
+                        sbs[sbh ^ sbn[0]] <= qs; sba[sbh ^ sbn[0]] <= dsa_q; sbb[sbh ^ sbn[0]] <= dsb_q;
+                        sbo[sbh ^ sbn[0]] <= o2q; sbk[sbh ^ sbn[0]] <= 5'(qs / 9'd12);
+                        lexp <= lexp + 9'd1;
+                        // the read in flight is lexp + 1 when streaming: ask for lexp + 2
+                        la <= la == lexp + 9'd1 ? lexp + 9'd2 : lexp + 9'd1;
+                    end else la <= la == lexp ? lexp + 9'd1 : lexp;   // lexp in flight, or ask again
+                    if (l_go) sbh <= ~sbh;
+                    sbn <= sbn + 2'(l_accept) - 2'(l_go);
+                    if (l_go && l_behind && la1 + 9'd1 > lskip) lskip <= la1 + 9'd1;
+                end
+                if (l_load2) begin l2v <= 1; l2s <= la1; l2a <= l1_addr; end
+                else if (l2v && ({1'b0, l2s} < {1'b0, ncom} + 10'd2 || pq_push)) l2v <= 0;
+            end
+            if (iwq_push) begin iwq[iwq_t] <= la1; iwq_t <= iwq_t + 1; end
+            if (iwq_pop) iwq_h <= iwq_h + 1;
+            iwq_n <= iwq_n + (iwq_push ? 4'd1 : 4'd0) - (iwq_pop ? 4'd1 : 4'd0);
+            if (pq_push) begin
+                pq_v[pq_t] <= 1; pq_pend[pq_t] <= 1; pq_step[pq_t] <= l2s; pq_addr[pq_t] <= l2a; pq_seq[pq_t] <= rd_issued;
+                pq_t <= pq_t + 1;
+            end
+            if (pq_pop) begin pq_v[pq_h] <= 0; pq_h <= pq_h + 1; end
+            pq_n <= pq_n + (PQB + 1)'(pq_push) - (PQB + 1)'(pq_pop);
+`ifndef SYNTHESIS
+            if (s4_hit && pq_addr[pq_h] != s4_rv_addr && v4 && adv && rs == R_EXEC)
+                $display("swp30_meg: prefetched address %05x for step %0d, S4 %05x", pq_addr[pq_h], pc4, s4_rv_addr);
+`endif
         end
     end
 endmodule

@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The MU2000's two SWP30 chips on one HDL datapath (hdl/swp30/swp30.sv, NCHIP = 2; milestone Y3)
 // against a firmware log of S-MU2000 (MU2000_Y0_LOG, split by tools/y0log_to_stim.py).
-//   swp30_pair_bench WAVE PREFIX [--sintab FILE] [--rlat N] [--wlat N] [--samples N]
+//   swp30_pair_bench WAVE PREFIX [--sintab FILE] [--rlat N] [--rgap N] [--wlat N] [--samples N]
 // PREFIX.master.txt / PREFIX.slave.txt give each chip's register accesses (their MELI lines are
 // ignored: the HDL wires the MELI inputs itself); PREFIX.expect.txt the logged outputs of every
 // sample. The accesses go in as one stream, in sample order, master before slave at each sample;
 // the HDL makes the samples they need. Every sample checks both chips' DAC pairs and the MELO
 // values the other chip takes against the log. Wave memory: one port, answered in order --wlat
 // clocks later. Reverb RAM: one per chip, reads answered in order --rlat clocks later; sine
-// table one clock, one per MEG. Prints the clocks a sample (both chips) and the worst sample.
+// table one clock, one per MEG; --rgap N: each reverb RAM port takes a request only every N clocks
+// (synthframe_mem_ddr3 takes one command every two clocks). Prints the clocks a sample (both
+// chips), their distribution, the worst sample, and the audio FIFO depth (in samples) that pacing
+// to real time at 1,133 clocks a sample needs: the smallest F for which a producer that may run at
+// most F samples ahead of a consumer taking one sample every 1,133 clocks never underruns.
 // --clocks-only: no PREFIX.expect.txt; only the clocks (for synthetic stimuli such as two
 // tools/swp30_stimgen.py --dense ones, whose single-chip exactness swp30_bench checks).
 #include "Vswp30_pair.h"
@@ -33,7 +37,7 @@ struct Rv {
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s WAVE PREFIX [--sintab FILE] [--rlat N] [--wlat N] [--samples N]\n", argv[0]); return 2; }
-    int rlat = 2, wlat = 2;
+    int rlat = 2, wlat = 2, rgap = 1;
     uint64_t limit_smp = ~0ull;
     const char *stfile = nullptr;
     bool clocks_only = false;
@@ -42,6 +46,7 @@ int main(int argc, char **argv) {
         if (a == "--sintab" && i + 1 < argc) stfile = argv[++i];
         else if (a == "--rlat" && i + 1 < argc) rlat = atoi(argv[++i]);
         else if (a == "--wlat" && i + 1 < argc) wlat = atoi(argv[++i]);
+        else if (a == "--rgap" && i + 1 < argc) rgap = std::max(1, atoi(argv[++i]));
         else if (a == "--samples" && i + 1 < argc) limit_smp = strtoull(argv[++i], nullptr, 0);
         else if (a == "--clocks-only") clocks_only = true;
     }
@@ -104,6 +109,9 @@ int main(int argc, char **argv) {
     // the 50 MHz budget (1,133 clocks a sample): samples over it, and the worst sample apart from
     // the reverb RAM region clears (a firmware effect change: up to 128 K words, here > 20,000 clocks)
     uint64_t over = 0, clears = 0, max_nc = 0, max_nc_at = 0;
+    // distribution of the clocks a sample, and the FIFO depth: the most (done_n - done_0) - n * 1133
+    uint64_t hist[6] = {};   // <= 1133, <= 1500, <= 2000, <= 4000, <= 20000, more
+    std::vector<uint32_t> dur;   // each sample's clocks (both chips)
     char line[4096];
     const uint64_t guard = 200000ull * (total + 10);
     while (n < total && fails < 10 && clk < guard) {
@@ -125,6 +133,7 @@ int main(int argc, char **argv) {
         h->rv_ack = 0; h->rv1_ack = 0;
         if (!rv[0].q.empty() && rv[0].q.front().first <= clk) { h->rv_rdata = rv[0].q.front().second; h->rv_ack = 1; rv[0].q.pop_front(); }
         if (!rv[1].q.empty() && rv[1].q.front().first <= clk) { h->rv1_rdata = rv[1].q.front().second; h->rv1_ack = 1; rv[1].q.pop_front(); }
+        h->rv_ready = h->rv1_ready = clk % uint64_t(rgap) == 0;
         h->st_ack = 0; h->st1_ack = 0;
         if (!rv[0].sq.empty()) { h->st_data = rv[0].sq.front(); h->st_ack = 1; rv[0].sq.pop_front(); }
         if (!rv[1].sq.empty()) { h->st1_data = rv[1].sq.front(); h->st1_ack = 1; rv[1].sq.pop_front(); }
@@ -164,7 +173,9 @@ int main(int argc, char **argv) {
             const Out &m = outs[0][n], &s = outs[1][n];
             const uint64_t done = std::max(m.clk, s.clk);
             if (n > 0) {
+                dur.push_back(uint32_t(std::min<uint64_t>(done - last_clk, 0xffffffffu)));
                 const uint64_t d = done - last_clk;
+                hist[d <= 1133 ? 0 : d <= 1500 ? 1 : d <= 2000 ? 2 : d <= 4000 ? 3 : d <= 20000 ? 4 : 5]++;
                 if (d > max_clk) { max_clk = d; max_at = n; }
                 if (d > 1133) over++;
                 if (d > 20000) clears++;
@@ -201,5 +212,27 @@ int main(int argc, char **argv) {
            (unsigned long long)max_clk, (unsigned long long)max_at,
            n ? double(rv[0].acc) / double(n) : 0.0, n ? double(rv[1].acc) / double(n) : 0.0,
            (unsigned long long)over, (unsigned long long)clears, (unsigned long long)max_nc, (unsigned long long)max_nc_at);
+    // the audio FIFO: the producer (these durations) may run at most F samples ahead of a consumer
+    // that takes one every 1,133 clocks once F are buffered; the smallest F with no underrun
+    auto fifo_ok = [&](size_t F) {
+        if (dur.size() <= F) return true;
+        std::vector<uint64_t> end(dur.size());
+        uint64_t t = 0, t0 = 0;
+        for (size_t i = 0; i < dur.size(); i++) {
+            if (i == F) t0 = end[F - 1];                     // the consumer starts
+            uint64_t start = t;
+            if (i >= F) start = std::max(start, t0 + uint64_t(i - F) * 1133);   // a free slot
+            t = end[i] = start + dur[i];
+            if (i >= F && end[i] > t0 + uint64_t(i) * 1133) return false;      // underrun
+        }
+        return true;
+    };
+    size_t lo = 1, hi = 1;
+    while (!fifo_ok(hi) && hi < (1u << 20)) hi <<= 1;
+    while (lo < hi) { size_t m = (lo + hi) / 2; if (fifo_ok(m)) hi = m; else lo = m + 1; }
+    printf("  clocks a sample: <=1133 %llu, 1134-1500 %llu, 1501-2000 %llu, 2001-4000 %llu, 4001-20000 %llu, more %llu; "
+           "audio FIFO for real-time pacing: %zu samples\n",
+           (unsigned long long)hist[0], (unsigned long long)hist[1], (unsigned long long)hist[2], (unsigned long long)hist[3],
+           (unsigned long long)hist[4], (unsigned long long)hist[5], lo);
     return fails ? 1 : 0;
 }

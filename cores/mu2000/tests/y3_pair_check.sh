@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # MU2000 Y3, local (needs the ROMs): both SWP30 chips on one HDL datapath (hdl/swp30/swp30.sv,
 # NCHIP = 2) against the firmware's own register streams, both chips at once.
-#   tests/y3_pair_check.sh [--rlat N] [CASE...]     default cases: spill dense
+#   tests/y3_pair_check.sh [--rlat N] [--rgap N] [CASE...]     default cases: spill dense
+# (--rgap N: each reverb RAM port takes a request every N clocks; DDR3's is 2)
 # spill: 16 parts each holding a six-note chord (96 notes: voices on the slave chip), written
 # here; the others are S-MU2000's MIDI cases (tools/make_test_midi.py). The patched reference
 # (ref/build.sh, without the co-simulation) renders each with the Y0 log (--boot 8, quiet-region
@@ -19,7 +20,9 @@ out="${MU2000_SIM_OUT:-$core/out/sim}"
 w="$out/y3pair"
 mkdir -p "$w/midi"
 rlat=12
+rgap=1
 if [ "${1:-}" = --rlat ]; then rlat=$2; shift 2; fi
+if [ "${1:-}" = --rgap ]; then rgap=$2; shift 2; fi
 cases=("$@")
 [ ${#cases[@]} -gt 0 ] || cases=(spill dense)
 
@@ -77,8 +80,8 @@ for c in "${cases[@]}"; do
         python3 "$core/tools/y0log_to_stim.py" "$w/$c.log" "$w/$c" > /dev/null
         rm -f "$w/$c.log"
     fi
-    if r=$("$out/swp30_pair_bench" "$w/wave32.bin" "$w/$c" --sintab "$roms/standin/sin-table.bin" --rlat "$rlat" 2>&1); then
-        echo "y3pair $c: $(tail -1 <<< "$r")"
+    if r=$("$out/swp30_pair_bench" "$w/wave32.bin" "$w/$c" --sintab "$roms/standin/sin-table.bin" --rlat "$rlat" --rgap "$rgap" 2>&1); then
+        echo "y3pair $c: $(tail -2 <<< "$r" | tr '\n' ' ')"
     else
         echo "y3pair $c: DIFFERENT: $(tail -3 <<< "$r" | tr '\n' ' ')"; fail=1
     fi
