@@ -54,6 +54,10 @@ contains MAME's SH7043, SWP30, SCI4 and HD44780 code, also BSD-3-Clause) at
 - `patches/0008-y2-sci4-timer-base.patch` (co-simulation builds only): an SCI4 access starts its
   timers from the CPU's cycle and ends the CPU's timeslice. Stock S-MU2000 counted them from the
   start of the current `run_cycles` chunk and fired them at the chunk's end (plan, Y2).
+- `patches/0009-y2-midi-event-at-cycle-top.patch` (co-simulation builds only): when the run loop's
+  `midi_step` starts an SCI clock with an event due now, the loop goes round again so the event
+  fires at the top of that cycle; stock S-MU2000 had read the event time before `midi_step` and
+  fired it at the end of the chunk (plan, Y2).
 - `sh2_pipe_model.h`: the model. A port of `SH_core`'s control logic (stage registers, stall
   and split conditions, PC and fetch, the multiplier's busy counter), clocked once per CPU
   cycle, fed with the reference's executed instructions (PC, opcode, T before it) for branch

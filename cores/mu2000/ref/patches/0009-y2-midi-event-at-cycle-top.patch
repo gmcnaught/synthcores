@@ -1,0 +1,16 @@
+diff --git a/src/mu2000.cpp b/src/mu2000.cpp
+index 09cd26c..38b7e8d 100644
+--- a/src/mu2000.cpp
++++ b/src/mu2000.cpp
+@@ -1367,6 +1367,11 @@ void mu2000::run_cycles(u64 n)
+ 		// MIDI のビット送出も跨がないように
+ 		midi_step(now);
+ 		usb_step(now);
++		// synthcores MU2000 Y2 (co-simulation builds only): a MIDI line change above can start an SCI's
++		// clock with an event due now; ev was read before it, so go round again: the event fires at
++		// the top of this cycle instead of at the end of a chunk computed from the old ev
++		if (m_cpu->cosim_active() && m_cpu->event_cycles() != ev)
++			continue;
+ 
+ 		u64 chunk = n;
+ 		if (ev && ev - now < chunk)

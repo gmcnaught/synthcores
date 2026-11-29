@@ -395,6 +395,7 @@ struct cosim {
 	Vsh2_cosim top{&ctx};
 	bus_timing bt;
 	bool in_access = false;
+	bool in_run = false;                         // inside cosim_run (the CPU's cycles), else the run loop's top
 	unsigned remaining = 0;
 	u32 key_a = 0; bool key_wr = false, key_id = false; unsigned key_ba = 0;
 	u64 n_int = 0, n_cycles = 0, n_wait = 0;
@@ -531,7 +532,11 @@ static void sci_tx_hook(int sci, int state)
 }
 static void sci_rx_hook(int sci, int state)
 {
-	if (g_cosim && g_cosim->pc) g_cosim->pc->op(6, false, 0, 0, 0, g_now_hook(), 0, unsigned(sci & 1), state != 0);
+	if (!g_cosim || !g_cosim->pc) return;
+	g_cosim->pc->op(6, false, 0, 0, 0, g_now_hook(), 0, unsigned(sci & 1), state != 0);
+	// MIDI in comes at the top of a cycle (the run loop's midi_step): with patch 0009 an event it
+	// makes due fires there, before the CPU's cycle
+	if (!g_cosim->in_run) g_cosim->pc->pump(true);
 }
 
 // the INTC's request: the HDL's against the reference's (set_internal_interrupt)
@@ -665,6 +670,7 @@ void sh2_device::cosim_run()
 {
 	cosim &c = *static_cast<cosim *>(m_cosim);
 	auto &t = c.top;
+	struct run_flag { bool &b; run_flag(bool &x) : b(x) { b = true; } ~run_flag() { b = false; } } rf(c.in_run);
 	while (m_sh2_state->icount > 0) {
 		const u64 now = total_cycles();
 		c.now = now;
