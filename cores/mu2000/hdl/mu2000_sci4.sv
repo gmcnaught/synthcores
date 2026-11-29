@@ -26,12 +26,27 @@ module mu2000_sci4 (
     input  logic [1:0]  op_kind,
     input  logic [5:0]  op_off,
     input  logic [7:0]  op_data,
-    output logic [7:0]  rdata,
+    output logic [7:0]  rdata,        // the last read's value, once busy is low after it
     output logic [3:0]  irq,          // the channels' interrupt lines (0/1: IRQ0, 3: IRQ1 on the board)
     output logic [3:0]  irq_next,     // the lines after this clock's operation (the INTC takes them on the same edge)
     input  logic        tick,         // now moves on by one after this clock
-    output logic        timers_due    // a timer is due by now (registered: computed from the next state and time)
+    output logic        timers_due,   // a timer is due by now (registered from the state and the time)
+    output logic        busy          // the clock after an operation (timers_due catches up)
 );
+
+    // The operation, registered on entry (it takes effect the clock after it is presented); the
+    // read value is held from that clock on (rdata), busy until the due flags have caught up
+    logic       xr_valid;
+    logic [1:0] xr_kind;
+    logic [5:0] xr_off;
+    logic [7:0] xr_data, rd_c;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin xr_valid <= 1'b0; xr_kind <= '0; xr_off <= '0; xr_data <= '0; rdata <= '0; end
+        else begin
+            xr_valid <= op_valid;
+            if (op_valid) begin xr_kind <= op_kind; xr_off <= op_off; xr_data <= op_data; end
+            if (xr_valid && xr_kind == 2'd0) rdata <= rd_c;
+        end
     localparam logic [47:0] NEVER = '1;
 
     typedef struct packed {
@@ -69,25 +84,39 @@ module mu2000_sci4 (
     endtask
 
     // timers_due and the earliest due channel a clock ahead, from the state and the time after
-    // this clock (a timer operation uses due_ch_r)
-    logic due_r;
-    logic [1:0] due_ch_r;
+    // this clock (a timer operation uses due_ch_r); after an operation they are a clock behind its
+    // change, so busy holds the next operation for that clock
+    // both cases are worked out (time stays, time moves on) and the registered tick picks one, so
+    // the CE decision (tick) is not on this path
+    logic [1:0] due_r;
+    logic [1:0] due_ch_r [2];
+    logic       tick_r;
     always_ff @(posedge clk or negedge rst_n)
-        if (!rst_n) begin due_r <= 1'b0; due_ch_r <= 2'd0; end
+        if (!rst_n) begin due_r <= 2'b00; due_ch_r[0] <= 2'd0; due_ch_r[1] <= 2'd0; tick_r <= 1'b0; end
         else begin
-            logic [47:0] tn, best;
-            logic d;
-            logic [1:0] dc;
-            tn = tick ? now + 48'd1 : now;
-            d = 1'b0; dc = 2'd0; best = NEVER;
-            for (int i = 0; i < 4; i++)
-                if (nx[i].expire != NEVER && nx[i].expire <= tn && nx[i].expire < best) begin
-                    best = nx[i].expire; dc = 2'(i); d = 1'b1;
-                end
-            due_r <= d;
-            due_ch_r <= dc;
+            tick_r <= tick;
+            for (int k = 0; k < 2; k++) begin
+                logic [47:0] tn, best;
+                logic d;
+                logic [1:0] dc;
+                tn = now + 48'(k);
+                d = 1'b0; dc = 2'd0; best = NEVER;
+                for (int i = 0; i < 4; i++)
+                    if (ch[i].expire != NEVER && ch[i].expire <= tn && ch[i].expire < best) begin
+                        best = ch[i].expire; dc = 2'(i); d = 1'b1;
+                    end
+                due_r[k] <= d;
+                due_ch_r[k] <= dc;
+            end
         end
-    assign timers_due = due_r;
+    wire       due_now = tick_r ? due_r[1] : due_r[0];
+    wire [1:0] due_ch  = tick_r ? due_ch_r[1] : due_ch_r[0];
+    assign timers_due = due_now;
+    logic busy_r;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) busy_r <= 1'b0;
+        else busy_r <= xr_valid;
+    assign busy = xr_valid || busy_r;
 
     always_comb begin
         logic [7:0] rd;
@@ -95,11 +124,11 @@ module mu2000_sci4 (
         for (int i = 0; i < 4; i++) nx[i] = ch[i];
         targets_n = targets;
         rd = 8'h00;
-        c = op_off[4:3];
-        if (op_valid) begin
-            case (op_kind)
-                2'd0: if (op_off < 6'h20) begin
-                    case (op_off[2:0])
+        c = xr_off[4:3];
+        if (xr_valid) begin
+            case (xr_kind)
+                2'd0: if (xr_off < 6'h20) begin
+                    case (xr_off[2:0])
                         3'd0: begin
                             if (nx[c].datamode == 8'h80) rd = nx[c].div;
                             else if (nx[c].datamode[0]) begin          // fifo_r
@@ -122,16 +151,16 @@ module mu2000_sci4 (
                     endcase
                 end
                 2'd1: begin
-                    if (op_off == 6'h20) targets_n = op_data;
-                    else if (op_off < 6'h20) begin
-                        case (op_off[2:0])
+                    if (xr_off == 6'h20) targets_n = xr_data;
+                    else if (xr_off < 6'h20) begin
+                        case (xr_off[2:0])
                             3'd0: begin
-                                if (nx[c].datamode == 8'h80) nx[c].div = op_data;
+                                if (nx[c].datamode == 8'h80) nx[c].div = xr_data;
                                 else if (nx[c].datamode[1]) begin      // fifo_w
                                     if (nx[c].tdr_full && nx[c].enable[2]) begin
                                         nx[c].status = 8'd6; nx[c].irq = 1'b1;
                                     end else begin
-                                        nx[c].tdr = op_data;
+                                        nx[c].tdr = xr_data;
                                         nx[c].tdr_full = 1'b1;
                                         if (nx[c].status == 8'd2) begin nx[c].status = 8'd0; nx[c].irq = 1'b0; end
                                         if (!nx[c].tx_active && nx[c].enable[1]) tx_start(nx[c], now);
@@ -141,34 +170,34 @@ module mu2000_sci4 (
                             3'd1: begin                                // enable_w
                                 logic [7:0] old;
                                 old = nx[c].enable;
-                                nx[c].enable = op_data;
-                                if (op_data[1] && !old[1]) begin       // tx_enabled
+                                nx[c].enable = xr_data;
+                                if (xr_data[1] && !old[1]) begin       // tx_enabled
                                     if (nx[c].tdr_full) tx_start(nx[c], now);
                                     else begin nx[c].status = nx[c].status | 8'h02; nx[c].irq = 1'b1; end
-                                end else if (!op_data[1] && old[1]) begin
+                                end else if (!xr_data[1] && old[1]) begin
                                     if (nx[c].status == 8'd2) begin nx[c].status = 8'd0; nx[c].irq = 1'b0; end
                                 end
                             end
-                            3'd3: nx[c].datamode = op_data;
+                            3'd3: nx[c].datamode = xr_data;
                             default: ;
                         endcase
                     end
                 end
-                2'd2: if (due_r) begin                              // tx_tick of the earliest due channel
+                2'd2: if (due_now) begin                              // tx_tick of the earliest due channel
                     logic [47:0] base;
                     logic [3:0] step;
-                    base = ch[due_ch_r].expire;
-                    nx[due_ch_r].expire = NEVER;
-                    step = nx[due_ch_r].tx_step;
-                    nx[due_ch_r].tx_step = step + 4'd1;
-                    if (step < 4'd9) nx[due_ch_r].expire = base + full_wait(nx[due_ch_r].div);
-                    else if (nx[due_ch_r].enable[1] && nx[due_ch_r].tdr_full) tx_start(nx[due_ch_r], base);
-                    else nx[due_ch_r].tx_active = 1'b0;
+                    base = ch[due_ch].expire;
+                    nx[due_ch].expire = NEVER;
+                    step = nx[due_ch].tx_step;
+                    nx[due_ch].tx_step = step + 4'd1;
+                    if (step < 4'd9) nx[due_ch].expire = base + full_wait(nx[due_ch].div);
+                    else if (nx[due_ch].enable[1] && nx[due_ch].tdr_full) tx_start(nx[due_ch], base);
+                    else nx[due_ch].tx_active = 1'b0;
                 end
                 default: ;
             endcase
         end
-        rdata = rd;
+        rd_c = rd;
     end
 
     always_ff @(posedge clk or negedge rst_n) begin

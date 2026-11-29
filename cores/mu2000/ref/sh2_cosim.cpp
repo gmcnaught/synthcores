@@ -328,9 +328,11 @@ struct periph_check {
 			m.eval();
 			n_busy++;
 		}
-		const unsigned c = m.bsc_cost;
-		clock();
+		clock();                  // the query's first clock
 		m.bq_valid = 0;
+		m.eval();
+		const unsigned c = m.bsc_cost;   // its cost, on the second
+		clock();
 		n_costs++;
 		return c;
 	}
@@ -344,9 +346,10 @@ struct periph_check {
 		m.now = now; m.tick = 0; m.x_op_valid = 0; m.brd_valid = 0;
 		m.s4_valid = 1; m.s4_kind = kind; m.s4_off = off; m.s4_data = data;
 		m.eval();
-		const u8 r = m.s4_rdata;
 		clock();
 		m.s4_valid = 0;
+		settle();                 // the SCI4 takes the operation a clock later; then its read value
+		const u8 r = m.s4_rdata;
 		n_s4++;
 		return r;
 	}

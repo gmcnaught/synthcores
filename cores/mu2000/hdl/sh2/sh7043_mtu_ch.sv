@@ -130,39 +130,39 @@ module sh7043_mtu_ch #(
     // ((((cur + 2^div - phase) >> div) + delay - 1) << div) + phase in two clocks without 48-bit
     // shifters. NO_EV: no event (stopped, an external clock, or nothing enabled).
     localparam logic [31:0] NO_EV = 32'hffffffff;
-    task automatic rec_delay(inout st_t s, output logic [31:0] delay);
-        delay = NO_EV;
+    // the delays to the overflow (index 4) and to each compare (0-3), NO_EV when not enabled; the
+    // delay is their minimum (taken a clock later)
+    task automatic rec_delay(inout st_t s, output logic [4:0][31:0] nd);
+        for (int i = 0; i < 5; i++) nd[i] = NO_EV;
         if (!s.active || !s.clock_ok) return;
         s.cc = s.clr < 3'd4 ? {1'b0, tgr_of(s, int'(s.clr))} + 17'd1 : 17'h10000;
         if (s.tier[4] && (s.cc == 17'h10000 || {1'b0, s.tcnt} >= s.cc))
-            delay = 32'h10000 - {16'h0, s.tcnt};
+            nd[4] = 32'h10000 - {16'h0, s.tcnt};
         for (int i = 0; i < TGRS; i++)
             if (s.tier[i] && irq_ok(i)) begin
-                logic [31:0] nd;
                 logic [15:0] cmp;
                 cmp = tgr_of(s, i) + 16'd1;
-                nd = NO_EV;
                 if (cmp > s.tcnt) begin
-                    if ({1'b0, s.tcnt} >= s.cc || {1'b0, cmp} <= s.cc) nd = {16'h0, cmp} - {16'h0, s.tcnt};
+                    if ({1'b0, s.tcnt} >= s.cc || {1'b0, cmp} <= s.cc) nd[i] = {16'h0, cmp} - {16'h0, s.tcnt};
                 end else if ({1'b0, cmp} <= s.cc) begin
-                    if ({1'b0, s.tcnt} < s.cc) nd = ({15'h0, s.cc} - {16'h0, s.tcnt}) + {16'h0, cmp};
-                    else nd = (32'h10000 - {16'h0, s.tcnt}) + {16'h0, cmp};
+                    if ({1'b0, s.tcnt} < s.cc) nd[i] = ({15'h0, s.cc} - {16'h0, s.tcnt}) + {16'h0, cmp};
+                    else nd[i] = (32'h10000 - {16'h0, s.tcnt}) + {16'h0, cmp};
                 end
-                if (delay > nd) delay = nd;
             end
     endtask
 
     // One operation a clock, in the reference's order: the update (update_counter) if the
     // operation makes one, then the register change, then recalc_event if it makes one. Each of
     // the three is built once (Quartus makes a copy per call site).
-    logic [1:0]  ph;                 // 0: idle or a one-clock operation; 1-3: the recalc clocks
+    logic [2:0]  ph;                 // 0: idle or a one-clock operation; 1-4: the recalc clocks
     st_t         s_r;
     logic [47:0] cur_r, x_r, dsh_r;
     logic [31:0] delay_r;
     logic        req_k;               // the operation was a write or an enable change (req)
     logic        do_rec_c;
     logic [47:0] rec_cur_c;
-    assign busy = ph != 2'd0;
+    assign busy = ph != 3'd0;
+    logic [4:0][31:0] nd_r;
 
     always_comb begin
         st_t s;
@@ -251,15 +251,27 @@ module sh7043_mtu_ch #(
 
     // the recalc clocks
     logic [47:0] m_r, ev_new;
+    logic [4:0][31:0] nd_c;
     logic [31:0] delay_c;
     st_t         s_d;
     always_comb begin
         s_d = s_r;
-        rec_delay(s_d, delay_c);
+        rec_delay(s_d, nd_c);
+        // the minimum as a tree on 18 bits (a delay is at most 2^17; NO_EV maps to all ones)
+        begin
+            logic [17:0] d [5];
+            logic [17:0] m01, m23, m4;
+            for (int i = 0; i < 5; i++) d[i] = nd_r[i] == NO_EV ? 18'h3ffff : nd_r[i][17:0];
+            m01 = d[0] < d[1] ? d[0] : d[1];
+            m23 = d[2] < d[3] ? d[2] : d[3];
+            m4 = m01 < m23 ? m01 : m23;
+            m4 = m4 < d[4] ? m4 : d[4];
+            delay_c = m4 == 18'h3ffff ? NO_EV : {14'h0, m4};
+        end
         m_r = 48'((16'd1 << s_r.div) - 16'd1);
         ev_new = delay_r == NO_EV ? 48'd0 : (x_r & ~m_r) + dsh_r + 48'(s_r.phase);
     end
-    assign req = ph == 2'd3 && req_k && s_r.active && ev_new != st.ev;
+    assign req = ph == 3'd4 && req_k && s_r.active && ev_new != st.ev;
 
     assign event_time = st.ev;
 
@@ -273,12 +285,12 @@ module sh7043_mtu_ch #(
             st.clock_ok <= 1'b1;
             st.clr <= 3'd4;
             st.cc <= 17'd1;
-            ph <= 2'd0; s_r <= '0; cur_r <= '0; x_r <= '0; dsh_r <= '0; delay_r <= '0; req_k <= 1'b0;
+            ph <= 3'd0; s_r <= '0; for (int i = 0; i < 5; i++) nd_r[i] <= '0; cur_r <= '0; x_r <= '0; dsh_r <= '0; delay_r <= '0; req_k <= 1'b0;
         end else begin
             case (ph)
-                2'd0: if (op_valid) begin
+                3'd0: if (op_valid) begin
                     if (do_rec_c) begin
-                        s_r <= st_next; cur_r <= rec_cur_c; ph <= 2'd1;
+                        s_r <= st_next; cur_r <= rec_cur_c; ph <= 3'd1;
                         req_k <= op_kind == 4'd1 || op_kind == 4'd3;
                     end else
                         st <= st_next;
@@ -294,16 +306,17 @@ module sh7043_mtu_ch #(
                         st.e <= v; st.u <= fl;
                     end
                 end
-                2'd1: begin s_r <= s_d; delay_r <= delay_c; ph <= 2'd2; end
-                2'd2: begin
+                3'd1: begin s_r <= s_d; for (int i = 0; i < 5; i++) nd_r[i] <= nd_c[i]; ph <= 3'd2; end
+                3'd2: begin delay_r <= delay_c; ph <= 3'd3; end
+                3'd3: begin
                     x_r <= cur_r + m_r + 48'd1 - 48'(s_r.phase);
                     dsh_r <= 48'(delay_r - 32'd1) << s_r.div;
-                    ph <= 2'd3;
+                    ph <= 3'd4;
                 end
                 default: begin
                     st <= s_r;
                     st.ev <= (!s_r.active || !s_r.clock_ok) ? 48'd0 : ev_new;
-                    ph <= 2'd0;
+                    ph <= 3'd0;
                 end
             endcase
         end

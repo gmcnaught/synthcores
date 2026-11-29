@@ -170,13 +170,14 @@ module mu2000_cpu (
     logic [1:0]  sci_txd;
     logic [15:0] port_e_dr, port_e_io, ext_e;
     logic [3:0]  s4_irq, s4_irq_next;
-    logic        s4_valid, s4_due;
+    logic        s4_valid, s4_due, s4_busy, p_busy;
     logic [1:0]  s4_kind, b_kind;
     logic [7:0]  s4_rdata;
     logic        b_valid, lcd_4bit;
     logic [23:0] b_addr;
     logic [15:0] b_data, b_rdata;
 
+    wire unit_busy = periph_busy || s4_busy;
     sh7043_periph periph (
         .clk, .rst_n, .now, .tick, .x_op_valid(x_valid), .x_op_kind(x_kind), .x_op_at_now(x_at_now),
         .op_addr(x_addr), .op_size8(x_size8), .op_wdata(x_wdata), .op_wmask(x_wmask), .op_vec(x_vec),
@@ -188,13 +189,13 @@ module mu2000_cpu (
         .port_ext_a(port_a_pins), .port_ext_e(ext_e), .port_a_dr(), .port_a_io(), .port_e_dr, .port_e_io, .port_pfc(),
         .bsc_cost, .bsc_n_refresh(), .periph_busy, .bsc_hold, .bsc_due, .hw_int(1'b1),
         .brf_valid(rf_go), .bq_valid(q_pend), .bq_addr(q_addr), .bq_size(q_size), .bq_wr(q_wr), .bq_now(q_now),
-        .bp_addr(acc_addr), .bp_size(acc_size), .bsc_ge3,
+        .bp_addr(acc_addr), .bp_size(acc_size), .bsc_lb,
         .sched_step, .sched_top, .sched_busy, .sched_event_time(),
         .irq_line({6'd0, s4_irq_next[3], |s4_irq_next[1:0]}), .irq_line_en(8'h03)
     );
     mu2000_sci4 sci4 (
         .clk, .rst_n, .now, .op_valid(s4_valid), .op_kind(s4_kind), .op_off(x_addr[5:0]), .op_data(x_wdata[7:0]),
-        .rdata(s4_rdata), .irq(s4_irq), .irq_next(s4_irq_next), .tick, .timers_due(s4_due)
+        .rdata(s4_rdata), .irq(s4_irq), .irq_next(s4_irq_next), .tick, .timers_due(s4_due), .busy(s4_busy)
     );
     mu2000_board_io board (
         .clk, .rst_n, .now, .op_valid(b_valid), .op_kind(b_kind), .op_addr(b_addr), .op_data(b_data),
@@ -225,11 +226,12 @@ module mu2000_cpu (
     state_t      st, ret;
     logic        in_acc, queried, dev_done, rd_have, mem_busy, mem_is_rd;
     // the BSC's cost query, answered on the clock after the access starts
-    logic        q_pend, c_known, r_ge3, q_wr;
+    logic        q_pend, q2, c_known, q_wr;
+    logic [6:0]  r_lb, kc;            // the cost's lower bound; the access's cycles so far
     logic [31:0] q_addr;
     logic [2:0]  q_size;
     logic [47:0] q_now;
-    logic        bsc_ge3;
+    logic [6:0]  bsc_lb;
     logic        rf_go;           // a new external access waits for the refresh that is due: make it
     logic [31:0] key_a;
     logic [3:0]  key_ba;
@@ -244,6 +246,7 @@ module mu2000_cpu (
     logic [31:0] d_acc;               // read results, assembled
     logic        d_board_pending;     // port E: the board's operation after a write / before a read
     logic        d_cap;               // the last operation's read value is to be taken (after its clocks)
+    logic        s4_issued;           // the SCI4 operation of this access is out
 
     wire top_pending = s4_due || sched_busy || midi_in != rx_seen;
     // the access, latched when it starts (its device operations and its last cycle use these)
@@ -251,7 +254,15 @@ module mu2000_cpu (
     logic [2:0]  r_size;
     logic [4:0]  r_shift;
     logic        r_wr, r_periph, r_sci4, r_latch, r_swp, r_mem, r_onram;
-    wire same_key = in_acc && bus_a == key_a && bus_ba == key_ba && core_wr == key_wr && bus_id == key_id;
+    // An access lasts from its first cycle to its last (our mem_wait low) or until the request drops
+    // (the multiplier busy): the core holds its request while it waits, so no compare is needed.
+    // Simulation checks that the request did not change.
+    wire same_key = in_acc;
+    // synopsys translate_off
+    always @(posedge clk)
+        if (res_n && bus_req && in_acc && (bus_a != key_a || bus_ba != key_ba || core_wr != key_wr || bus_id != key_id))
+            $display("mu2000_cpu: the core changed its request during an access (%08x -> %08x)", key_a, bus_a);
+    // synopsys translate_on
     wire new_acc  = bus_req && !same_key;
 
     // the INTC's request
@@ -340,8 +351,8 @@ module mu2000_cpu (
         b_valid = 1'b0; b_kind = 2'd0; b_addr = r_addr[23:0]; b_data = 16'h0;
         ce = !res_n && res_cnt[0]; tick = 1'b0; mem_wait_c = 1'b1; rf_go = 1'b0;
         if (res_n) case (st)
-            S_TOP, S_CYC: if (st == S_TOP && (periph_busy || top_pending)) begin
-                if (periph_busy) ;
+            S_TOP, S_CYC: if (st == S_TOP && (unit_busy || top_pending)) begin
+                if (unit_busy) ;
                 else if (s4_due) begin s4_valid = 1'b1; s4_kind = 2'd2; end
                 else if (sched_busy) sched_step = 1'b1;
                 else if (midi_in[0] != rx_seen[0] || midi_in[1] != rx_seen[1]) begin
@@ -349,7 +360,7 @@ module mu2000_cpu (
                     x_line = (midi_in[0] != rx_seen[0]) ? 3'd0 : 3'd1;
                     x_state = (midi_in[0] != rx_seen[0]) ? midi_in[0] : midi_in[1];
                 end
-            end else if (run && !periph_busy && intc_settled) begin
+            end else if (run && !unit_busy && intc_settled) begin
                 // the cycle (the top's work done, on this clock or before)
                     if (skip != 10'd0) tick = 1'b1;                   // the CPU held, time runs
                     else if (new_acc && (core_wr || !a_mem || !m_req)) begin
@@ -361,9 +372,9 @@ module mu2000_cpu (
                             ce = 1'b1; tick = 1'b1;
                         end
                     end else if (bus_req && same_key && !c_known) begin
-                        // the cost is being answered on this clock: a wait cycle if it is 3 or more
-                        // for certain, else wait a clock for it
-                        if (r_ge3) begin ce = 1'b1; tick = 1'b1; end
+                        // the cost is still being worked out: a wait cycle if the lower bound says so,
+                        // else wait a clock for it
+                        if (kc + 7'd1 < r_lb) begin ce = 1'b1; tick = 1'b1; end
                     end else if (bus_req && same_key && remaining != 32'd0) begin
                         ce = 1'b1; tick = 1'b1;                       // a wait cycle
                     end else if (bus_req && same_key) begin
@@ -375,9 +386,9 @@ module mu2000_cpu (
                         ce = 1'b1; tick = 1'b1;                       // no access (or the multiplier busy)
                     end
             end
-            S_PUMP: if (!periph_busy && sched_busy) sched_step = 1'b1;
-            S_POST: if (!periph_busy) begin x_valid = 1'b1; x_kind = 3'd5; x_vec = taken_vec; end
-            S_DEV: if (!periph_busy) begin
+            S_PUMP: if (!unit_busy && sched_busy) sched_step = 1'b1;
+            S_POST: if (!unit_busy) begin x_valid = 1'b1; x_kind = 3'd5; x_vec = taken_vec; end
+            S_DEV: if (!unit_busy) begin
                 if (r_periph) begin
                     if (d_board_pending) begin
                         // the board's LCD bus: before a port E DR read (pins as inputs), after a
@@ -391,8 +402,8 @@ module mu2000_cpu (
                         x_wdata = dops[d_i].wdata; x_wmask = dops[d_i].wmask;
                     end
                 end else if (r_sci4) begin
-                    s4_valid = 1'b1; s4_kind = r_wr ? 2'd1 : 2'd0;
-                    x_addr = r_addr - 32'h00f00000; x_wdata = {8'h0, r_wval[7:0]};
+                    s4_valid = !s4_issued; s4_kind = r_wr ? 2'd1 : 2'd0;
+                    x_addr = {26'h0, r_addr[5:0]}; x_wdata = {8'h0, r_wval[7:0]};   // F00000 is aligned
                 end else begin   // a latch
                     b_valid = 1'b1; b_kind = r_wr ? 2'd2 : 2'd3; b_data = {8'h0, r_wval[7:0]};
                 end
@@ -431,11 +442,11 @@ module mu2000_cpu (
             in_acc <= 1'b0; queried <= 1'b0; dev_done <= 1'b0; rd_have <= 1'b0;
             key_a <= '0; key_ba <= '0; key_wr <= 1'b0; key_id <= 1'b0;
             remaining <= '0; rd_val <= '0; skip <= '0; rx_seen <= 2'b11; taken_vec <= '0;
-            d_i <= '0; d_n <= '0; d_acc <= '0; d_board_pending <= 1'b0; d_cap <= 1'b0;
+            d_i <= '0; d_n <= '0; d_acc <= '0; d_board_pending <= 1'b0; d_cap <= 1'b0; s4_issued <= 1'b0;
             m_req <= 1'b0; m_addr <= '0; m_size <= '0; m_wr <= 1'b0; m_wdata <= '0; m_cycle <= '0;
             mem_busy <= 1'b0; mem_is_rd <= 1'b0; ext_e <= 16'hffff;
             unknown_access <= 1'b0;
-            q_pend <= 1'b0; c_known <= 1'b0; r_ge3 <= 1'b0; q_addr <= '0; q_size <= '0; q_wr <= 1'b0; q_now <= '0;
+            q_pend <= 1'b0; q2 <= 1'b0; c_known <= 1'b0; r_lb <= '0; kc <= '0; q_addr <= '0; q_size <= '0; q_wr <= 1'b0; q_now <= '0;
             r_addr <= '0; r_wval <= '0; r_size <= '0; r_shift <= '0;
             r_wr <= 1'b0; r_periph <= 1'b0; r_sci4 <= 1'b0; r_latch <= 1'b0; r_swp <= 1'b0; r_mem <= 1'b0; r_onram <= 1'b0;
         end else if (res_n) begin
@@ -448,13 +459,13 @@ module mu2000_cpu (
                 if (mem_is_rd && in_acc) begin rd_val <= mem_rdata; rd_have <= 1'b1; end
             end
             case (st)
-                S_TOP, S_CYC: if (st == S_TOP && (periph_busy || top_pending)) begin
-                    if (!periph_busy && !s4_due && !sched_busy) begin
+                S_TOP, S_CYC: if (st == S_TOP && (unit_busy || top_pending)) begin
+                    if (!unit_busy && !s4_due && !sched_busy) begin
                         if (midi_in[0] != rx_seen[0]) rx_seen[0] <= midi_in[0];
                         else rx_seen[1] <= midi_in[1];
                         st <= S_PUMP; ret <= S_TOP;
                     end
-                end else if (run && !periph_busy && intc_settled) begin
+                end else if (run && !unit_busy && intc_settled) begin
                         if (skip != 10'd0) begin
                             skip <= skip - 10'd1;
                             st <= S_TOP;
@@ -467,7 +478,7 @@ module mu2000_cpu (
                                 r_swp <= a_swp; r_mem <= a_mem; r_onram <= a_onram;
                                 dev_done <= !(a_periph || a_sci4 || a_latch);
                                 rd_have <= core_wr;
-                                d_i <= '0; d_n <= '0; d_acc <= '0; d_board_pending <= 1'b0; d_cap <= 1'b0;
+                                d_i <= '0; d_n <= '0; d_acc <= '0; d_board_pending <= 1'b0; d_cap <= 1'b0; s4_issued <= 1'b0;
                                 if (a_periph && !checked_periph(acc_addr)) unknown_access <= 1'b1;
                                 if (a_mem && acc_addr >= 32'h00c00000 && acc_addr < 32'h01000000) unknown_access <= 1'b1;
                                 // memory reads start now; on-chip RAM is read on this clock
@@ -478,7 +489,7 @@ module mu2000_cpu (
                                 remaining <= 32'd0;
                                 if (!a_cost1) begin
                                     // this clock was the first wait cycle; the BSC answers next clock
-                                    q_pend <= 1'b1; c_known <= 1'b0; r_ge3 <= bsc_ge3;
+                                    q_pend <= 1'b1; c_known <= 1'b0; r_lb <= bsc_lb; kc <= 7'd1;
                                     q_addr <= acc_addr; q_size <= acc_size; q_wr <= core_wr; q_now <= now;
                                     if (int_ack) begin taken_vec <= int_vec; st <= S_POST; end
                                     else st <= S_TOP;
@@ -486,7 +497,8 @@ module mu2000_cpu (
                                     c_known <= 1'b1;                          // the last cycle is this one
                             end
                         end else if (bus_req && same_key && !c_known) begin
-                            if (r_ge3) begin
+                            if (kc + 7'd1 < r_lb) begin
+                                kc <= kc + 7'd1;
                                 if (int_ack) begin taken_vec <= int_vec; st <= S_POST; end
                                 else st <= S_TOP;
                             end
@@ -525,9 +537,9 @@ module mu2000_cpu (
                             else st <= S_TOP;
                         end
                 end
-                S_PUMP: if (!periph_busy && !sched_busy) st <= ret;
-                S_POST: if (!periph_busy) begin st <= S_PUMP; ret <= S_TOP; end
-                S_DEV: if (!periph_busy) begin
+                S_PUMP: if (!unit_busy && !sched_busy) st <= ret;
+                S_POST: if (!unit_busy) begin st <= S_PUMP; ret <= S_TOP; end
+                S_DEV: if (!unit_busy) begin
                     if (r_periph) begin
                         if (d_board_pending) begin
                             d_board_pending <= 1'b0;
@@ -548,7 +560,9 @@ module mu2000_cpu (
                             if (!r_wr) begin rd_val <= d_val; rd_have <= 1'b1; end
                             dev_done <= 1'b1; st <= S_CYC;
                         end
-                    end else begin
+                    end else if (r_sci4 && !s4_issued)
+                        s4_issued <= 1'b1;                      // the SCI4 answers after its clocks (busy)
+                    else begin
                         if (!r_wr) begin
                             rd_val <= (r_sci4 ? {24'h0, s4_rdata} : {24'h0, b_rdata[7:0]}) << r_shift;
                             rd_have <= 1'b1;
@@ -558,12 +572,13 @@ module mu2000_cpu (
                 end
                 default: ;
             endcase
-            // the BSC's answer for the access that started on the last clock: the wait cycles left
-            // before its last cycle (the first was the start's clock, one more if this clock was one)
-            if (q_pend && !bsc_hold) begin
-                q_pend <= 1'b0;
+            // the BSC answers in two clocks (q_pend, q2); then the wait cycles left before the
+            // access's last cycle: cost - 1 - the cycles so far (kc, one more if this clock was one)
+            q2 <= q_pend && !bsc_hold;
+            if (q_pend && !bsc_hold) q_pend <= 1'b0;
+            if (q2) begin
                 c_known <= 1'b1;
-                remaining <= bsc_cost - 32'd2 - (ce ? 32'd1 : 32'd0);
+                remaining <= bsc_cost - 32'd1 - 32'(kc) - (ce ? 32'd1 : 32'd0);
             end
         end
     end

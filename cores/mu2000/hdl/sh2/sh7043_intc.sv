@@ -53,9 +53,10 @@ module sh7043_intc (
     function automatic cand_t pick(input cand_t a, input cand_t b);
         return (b.lv > a.lv) ? b : a;
     endfunction
-    cand_t req_c;
+    cand_t req_c, req_s;
+    cand_t c_r [32];                 // the slots' candidates, registered (the CPU's copy is a clock later)
+    cand_t c [32];
     always_comb begin
-        cand_t c [32];
         for (int sl = 0; sl < 32; sl++) begin
             logic [3:0] lv;
             logic [7:0] v;
@@ -69,19 +70,37 @@ module sh7043_intc (
                     if (pend[8 + 4 * (sl - 8) + k]) begin any = 1'b1; v = 8'(72 + 4 * (sl - 8) + k); end
             c[sl] = any ? cand_t'({$signed({1'b0, lv}), v}) : cand_t'({-5'sd1, 8'd0});
         end
+        begin
+            cand_t t [32];
+            for (int i = 0; i < 32; i++) t[i] = c[i];
+            for (int w = 16; w >= 1; w = w / 2)
+                for (int i = 0; i < w; i++) t[i] = pick(t[2 * i], t[2 * i + 1]);
+            req_c = t[0];
+        end
+    end
+    always_comb begin
+        cand_t t [32];
+        for (int i = 0; i < 32; i++) t[i] = c_r[i];
         for (int w = 16; w >= 1; w = w / 2)
-            for (int i = 0; i < w; i++) c[i] = pick(c[2 * i], c[2 * i + 1]);
-        req_c = c[0];
+            for (int i = 0; i < w; i++) t[i] = pick(t[2 * i], t[2 * i + 1]);
+        req_s = t[0];
     end
     assign level = req_c.lv;
     assign vector = req_c.v;
-    // registered copy for the CPU (settled: it is the request of the current state)
+    // registered copy for the CPU, two clocks after the state (the slots, then the tree); settled:
+    // it is the request of the current state (no change on the last two clocks)
+    logic quiet_d;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            level_r <= -5'sd1; vector_r <= 8'd0; settled <= 1'b1;
+            level_r <= -5'sd1; vector_r <= 8'd0; settled <= 1'b1; quiet_d <= 1'b1;
+            for (int i = 0; i < 32; i++) c_r[i] <= cand_t'({-5'sd1, 8'd0});
         end else begin
-            level_r <= req_c.lv; vector_r <= req_c.v;
-            settled <= !(op_valid && op_kind != 3'd0) && hw_raise == 96'd0 && ((hw_line ^ lines) & hw_line_en) == 8'd0;
+            logic quiet;
+            quiet = !(op_valid && op_kind != 3'd0) && hw_raise == 96'd0 && ((hw_line ^ lines) & hw_line_en) == 8'd0;
+            for (int i = 0; i < 32; i++) c_r[i] <= c[i];
+            level_r <= req_s.lv; vector_r <= req_s.v;
+            quiet_d <= quiet;
+            settled <= quiet && quiet_d;
         end
     end
 

@@ -67,7 +67,7 @@ module sh7043_mtu (
     logic [47:0] ev [3];
     logic [5:0]  rs [3];
     logic [2:0]  rq, bz;
-    assign busy = |bz || bz_d;
+    assign busy = |bz || |bz_d;
     genvar g;
     generate
     for (g = 0; g < 3; g++) begin : ch
@@ -110,17 +110,22 @@ module sh7043_mtu (
         endcase
     end
 
-    // the channels' earliest event, registered (busy covers the clock after a channel's change)
-    logic bz_d;
+    // the channels' earliest event in two registered steps (busy covers the two clocks after a
+    // channel's change)
+    function automatic logic [47:0] earliest(input logic [47:0] a, input logic [47:0] b);
+        if (a == 48'd0) return b;
+        if (b == 48'd0) return a;
+        return a < b ? a : b;
+    endfunction
+    logic [47:0] e01, e2;
+    logic [1:0]  bz_d;
     always_ff @(posedge clk or negedge rst_n)
-        if (!rst_n) begin next_event <= 48'd0; bz_d <= 1'b0; end
+        if (!rst_n) begin next_event <= 48'd0; e01 <= 48'd0; e2 <= 48'd0; bz_d <= 2'b00; end
         else begin
-            logic [47:0] e;
-            e = 48'd0;
-            for (int k = 0; k < 3; k++)
-                if (ev[k] != 48'd0 && (e == 48'd0 || ev[k] < e)) e = ev[k];
-            next_event <= e;
-            bz_d <= |bz;
+            e01 <= earliest(ev[0], ev[1]);
+            e2 <= ev[2];
+            next_event <= earliest(e01, e2);
+            bz_d <= {bz_d[0], |bz};
         end
 
     always_ff @(posedge clk or negedge rst_n) begin

@@ -31,9 +31,10 @@ module sh7043_bsc (
     input  logic [2:0]  op_size,     // query: 1, 2 or 4 bytes
     input  logic        op_write,    // query: a write
     output logic [15:0] rdata,
-    output logic [31:0] cost,        // query result
+    output logic [31:0] cost,        // the query's cost, on the clock after it (from its registers)
     output logic [31:0] n_refresh,
     output logic        hold,        // a query made a refresh instead: keep it on
+    output logic        busy,        // the clock after a register write (due_r catches up)
     // the cost query (its own port): an access of q_size bytes at q_addr starting at cycle q_now
     input  logic        rf_valid,    // make the refresh that is due (an external access is waiting for it)
     input  logic        q_valid,
@@ -44,7 +45,7 @@ module sh7043_bsc (
     // a lower bound for an access the CPU is starting (p_addr, p_size): its cost is 3 or more
     input  logic [31:0] p_addr,
     input  logic [2:0]  p_size,
-    output logic        ge3,
+    output logic [6:0]  cost_lb,     // its cost is at least this (from the area and the wait settings)
     input  logic        tick,        // now moves on by one after this clock
     output logic        due_r        // a refresh is due (registered from the next state and time): an
                                      // external query will hold
@@ -120,8 +121,10 @@ module sh7043_bsc (
         return n == 3'd4 ? v << 2 : n == 3'd2 ? v << 1 : v;
     endfunction
 
-    task automatic query(inout st_t s, input logic [31:0] a, input logic [2:0] size, input logic wr, input logic [47:0] qt,
-                         output logic [31:0] c_out);
+    // the query's first clock: the cycle the bus is free for the access (sstart), its cycles (c),
+    // and the row / CS3-read state; ext: it takes the external bus (the second clock moves bus_free)
+    task automatic query1(inout st_t s, input logic [31:0] a, input logic [2:0] size, input logic wr, input logic [47:0] qt,
+                          output logic [47:0] sstart_o, output logic [31:0] c_o, output logic ext_o);
         logic [3:0] ar;
         logic [47:0] q, sstart, idle_end;
         logic [31:0] c;
@@ -129,12 +132,12 @@ module sh7043_bsc (
         logic [2:0] n;
         ar = area(a);
         q = qt;
-        c_out = 32'd1;
+        sstart_o = q; c_o = 32'd1; ext_o = 1'b0;
         if (ar == 4'd10 || ar == 4'd12) return;
         if (ar == 4'd11) begin
             width = (a[11:0] >= 12'h1a0 && a[11:0] < 12'h1c0) ? 3'd1 : 3'd2;
             n = ncyc(size, width);
-            c_out = 32'(n) * 32'(periph_cycles(a));
+            c_o = 32'(n) * 32'(periph_cycles(a));
             return;
         end
         bus_start(s, q, sstart);
@@ -174,8 +177,7 @@ module sh7043_bsc (
             if (s.last_cs3_read && (ar != 4'd3 || wr) && sstart < idle_end) sstart = idle_end;
             s.last_cs3_read = ar == 4'd3 && !wr;
         end
-        s.bus_free = sstart + 48'(c);
-        c_out = 32'(sstart - q) + c;
+        sstart_o = sstart; c_o = c; ext_o = 1'b1;
     endtask
 
     function automatic logic refresh_due(input st_t s, input logic [47:0] t);
@@ -188,17 +190,28 @@ module sh7043_bsc (
         logic [3:0] ar;
         logic [2:0] width, n;
         ar = area(p_addr);
-        ge3 = 1'b0;
+        cost_lb = 7'd1;
         if (ar == 4'd11) begin
             width = (p_addr[11:0] >= 12'h1a0 && p_addr[11:0] < 12'h1c0) ? 3'd1 : 3'd2;
-            ge3 = ncyc(p_size, width) != 3'd1 || periph_cycles(p_addr) == 2'd3;
-        end else if (ar <= 4'd3) begin
+            cost_lb = 7'(ncyc(p_size, width)) * 7'(periph_cycles(p_addr));
+        end else if (ar == 4'd4)
+            cost_lb = 7'd2;                                       // a DRAM page hit: the column cycle
+        else if (ar <= 4'd3) begin
             if (ar == 4'd0) width = 3'd4;
             else if (st.bcr1[4 + ar[1:0]]) width = 3'd4;
             else width = st.bcr1[ar[1:0]] ? 3'd2 : 3'd1;
-            ge3 = ncyc(p_size, width) != 3'd1 || st.wcr1[4 * ar[1:0] +: 4] != 4'd0 || st.bcr2[ar[1:0]];
+            cost_lb = 7'(times_n(32'd2 + 32'(st.wcr1[4 * ar[1:0] +: 4]) + (st.bcr2[ar[1:0]] ? 32'd2 : 32'd0), ncyc(p_size, width)));
         end
     end
+
+    // the query's second clock: cost and bus_free from the first's registers
+    logic        q1_valid, q1_ext;
+    logic [47:0] q1_sstart, q1_q;
+    logic [31:0] q1_c;
+    logic [47:0] q1_sstart_n;
+    logic [31:0] q1_c_n;
+    logic        q1_ext_n;
+    assign cost = q1_valid ? 32'(q1_sstart - q1_q) + q1_c : 32'd0;
 
     function automatic logic external(input logic [31:0] a);
         logic [3:0] ar;
@@ -214,6 +227,7 @@ module sh7043_bsc (
         c = 32'd0;
         rd = 16'h0;
         hold = 1'b0;
+        q1_sstart_n = '0; q1_c_n = '0; q1_ext_n = 1'b0;
         if (rf_valid && refresh_due(s, now)) begin
             refresh_one(s);
             hold = 1'b1;
@@ -221,7 +235,7 @@ module sh7043_bsc (
             refresh_one(s);
             hold = 1'b1;
         end else if (q_valid)
-            query(s, q_addr, q_size, q_wr, q_now, c);
+            query1(s, q_addr, q_size, q_wr, q_now, q1_sstart_n, q1_c_n, q1_ext_n);
         else if (op_valid) begin
             case (op_kind)
                 3'd0: case (op_addr[4:0])
@@ -252,16 +266,38 @@ module sh7043_bsc (
                 default: ;
             endcase
         end
+        if (q1_valid && q1_ext) s.bus_free = q1_sstart + 48'(q1_c);
         rdata = rd;
-        cost = c;
         st_next = s;
     end
 
     assign n_refresh = st.n_refresh;
 
+    // both cases (time stays, time moves on) from the registered state, picked by the registered
+    // tick. A clock behind a change of the state: busy covers a register write; after a refresh a
+    // stale flag only costs a clock (the BSC checks again before making one)
+    logic [1:0] due2;
+    logic       tick_r, wr_d;
     always_ff @(posedge clk or negedge rst_n)
-        if (!rst_n) due_r <= 1'b0;
-        else due_r <= cks_div(st_next.rtcsr) != 13'd0 && st_next.next_refresh <= (tick ? now + 48'd1 : now);
+        if (!rst_n) begin due2 <= 2'b00; tick_r <= 1'b0; wr_d <= 1'b0; end
+        else begin
+            tick_r <= tick;
+            due2[0] <= cks_div(st.rtcsr) != 13'd0 && st.next_refresh <= now;
+            due2[1] <= cks_div(st.rtcsr) != 13'd0 && st.next_refresh <= now + 48'd1;
+            wr_d <= op_valid && op_kind == 3'd1;
+        end
+    assign due_r = tick_r ? due2[1] : due2[0];
+    assign busy = wr_d;
+
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin
+            q1_valid <= 1'b0; q1_ext <= 1'b0; q1_sstart <= '0; q1_q <= '0; q1_c <= '0;
+        end else begin
+            q1_valid <= q_valid && !hold;
+            if (q_valid && !hold) begin
+                q1_ext <= q1_ext_n; q1_sstart <= q1_sstart_n; q1_q <= q_now; q1_c <= q1_c_n;
+            end
+        end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin

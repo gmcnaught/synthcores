@@ -26,7 +26,8 @@ module sh7043_adc_ms (
     output logic [15:0] rdata,
     output logic        raise,       // ADI raised by this clock's operation
     output logic [47:0] next_event,
-    output logic        req
+    output logic        req,
+    output logic        busy         // the clock after an operation that moved next_event
 );
     localparam logic [2:0] M_ACTIVE = 3'b001, M_REPEAT = 3'b010, M_ROTATE = 3'b100;
 
@@ -38,15 +39,27 @@ module sh7043_adc_ms (
         logic [1:0]  channel;
         logic [47:0] next_event;
         logic        cu;             // conversion_wait from a write called the CPU's internal_update
+        // what the operation does to next_event (the sum is made on the next clock): keep, zero, or
+        // set to (now, or the operation's time t) + ne_tm
+        logic [1:0]  ne_act;
+        logic        ne_now;
+        logic [6:0]  ne_tm;
     } st_t;
+    localparam logic [1:0] NE_KEEP = 2'd0, NE_ZERO = 2'd1, NE_SET = 2'd2;
+    // next_event is 0 after the operation so far
+    function automatic logic ne_zero(input st_t s);
+        return s.ne_act == NE_ZERO || (s.ne_act == NE_KEEP && s.next_event == 48'd0);
+    endfunction
 
     st_t st, st_next;
+    // the operation's time: now for an event's catch-up, else now - 1
+    wire [47:0] op_t = (op_kind == 2'd2 && op_at_now) ? now : (now == 48'd0 ? 48'd0 : now - 48'd1);
 
     function automatic logic [9:0] an_of(input logic [39:0] a, input logic [1:0] ch);
         return a[10 * ch +: 10];
     endfunction
     function automatic logic free_running(input st_t s);
-        return s.mode[1] && s.adcsr[5] && !s.adcsr[6] && s.next_event == 48'd0;
+        return s.mode[1] && s.adcsr[5] && !s.adcsr[6] && ne_zero(s);
     endfunction
     // the reference's start mode and channels (mode_update): SCAN runs AN0..CH, else CH once
     function automatic logic [2:0] start_mode(input st_t s);
@@ -69,9 +82,10 @@ module sh7043_adc_ms (
         logic [15:0] rd;
         s = st;
         s.cu = 1'b0;
+        s.ne_act = NE_KEEP; s.ne_now = 1'b0; s.ne_tm = 7'd0;
         r = 1'b0;
         rd = 16'h0;
-        t = (op_kind == 2'd2 && op_at_now) ? now : (now == 48'd0 ? 48'd0 : now - 48'd1);
+        t = op_t;
         if (op_valid) begin
             case (op_kind)
                 2'd0: begin
@@ -91,7 +105,7 @@ module sh7043_adc_ms (
                     else if (op_reg == 3'd5) s.adcr = op_wdata;
                 end
                 2'd2: if (s.next_event != 48'd0 && s.next_event <= t) begin
-                    s.next_event = 48'd0;
+                    s.ne_act = NE_ZERO;
                     timeout(s, t, r);
                 end
                 default: ;
@@ -109,8 +123,8 @@ module sh7043_adc_ms (
     endtask
 
     // the conversion's result is due conv_time after t (from a write: the CPU's total_cycles, now)
-    task automatic conversion_wait(inout st_t s, input logic first, input logic [47:0] t);
-        s.next_event = t + conv_time(s, first);
+    task automatic conversion_wait(inout st_t s, input logic first, input logic from_now);
+        s.ne_act = NE_SET; s.ne_now = from_now; s.ne_tm = 7'(conv_time(s, first));
         s.cu = 1'b1;                                 // only a write's call asks (a catch-up's is ignored: req)
     endtask
 
@@ -122,16 +136,16 @@ module sh7043_adc_ms (
             return;
         end
         s.buf0 = an_of(an, s.channel);              // sampling
-        conversion_wait(s, 1'b1, now);
+        conversion_wait(s, 1'b1, 1'b1);
     endtask
 
     task automatic adcsr_w(inout st_t s, input logic [7:0] d);
         logic [7:0] prev;
         prev = s.adcsr;
         s.adcsr = (d & 8'h73) | (s.adcsr & d & 8'h80);
-        if (s.mode[1] && s.next_event == 48'd0) begin
+        if (s.mode[1] && ne_zero(s)) begin
             if (!s.adcsr[5]) done(s);
-            else if (s.adcsr[6]) conversion_wait(s, 1'b0, now);
+            else if (s.adcsr[6]) conversion_wait(s, 1'b0, 1'b1);
         end
         if (!prev[5] && s.adcsr[5]) start_conversion(s);
     endtask
@@ -142,7 +156,7 @@ module sh7043_adc_ms (
             if (s.channel != s.adcsr[1:0]) begin
                 s.channel = s.channel + 2'd1;
                 s.buf0 = an_of(an, s.channel);
-                conversion_wait(s, 1'b0, t);
+                conversion_wait(s, 1'b0, 1'b0);
                 return;
             end
             s.channel = start_channel(s);
@@ -161,8 +175,26 @@ module sh7043_adc_ms (
 
     assign next_event = st.next_event;
 
+    // the clock after an operation that changed next_event: the sum (busy meanwhile)
+    logic        ne_pend;
+    logic [1:0]  ne_act_r;
+    logic [47:0] ne_base_r;
+    logic [6:0]  ne_tm_r;
+    assign busy = ne_pend;
     always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) st <= '0;
-        else st <= st_next;
+        if (!rst_n) begin
+            st <= '0;
+            ne_pend <= 1'b0; ne_act_r <= NE_KEEP; ne_base_r <= '0; ne_tm_r <= '0;
+        end else begin
+            st <= st_next;
+            ne_pend <= 1'b0;
+            if (op_valid && st_next.ne_act != NE_KEEP) begin
+                ne_pend <= 1'b1;
+                ne_act_r <= st_next.ne_act;
+                ne_base_r <= st_next.ne_now ? now : op_t;
+                ne_tm_r <= st_next.ne_tm;
+            end
+            if (ne_pend) st.next_event <= ne_act_r == NE_ZERO ? 48'd0 : ne_base_r + 48'(ne_tm_r);
+        end
     end
 endmodule

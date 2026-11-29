@@ -72,7 +72,7 @@ module sh7043_cmt (
     logic [3:0]  k_off;
     logic [15:0] k_wdata, k_wmask, rd_r;
     logic        cu_r;
-    assign busy = ph != 2'd0;
+    assign busy = ph != 2'd0 || ph3_d;
 
     // clock 0
     st_t         s0;
@@ -272,12 +272,19 @@ module sh7043_cmt (
         else    begin s.ne0 = n; s.nx0 = n; end
     endtask
 
-    // next event for the scheduler: the earliest ne of a running channel with CMIE
-    always_comb begin
-        next_event = 48'd0;
-        if (str[0] && csr[0][6] && ne[0] != 48'd0) next_event = ne[0];
-        if (str[1] && csr[1][6] && ne[1] != 48'd0 && (next_event == 48'd0 || ne[1] < next_event)) next_event = ne[1];
-    end
+    // next event for the scheduler: the earliest ne of a running channel with CMIE, registered
+    // (busy covers the clock after a commit)
+    logic ph3_d;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin next_event <= 48'd0; ph3_d <= 1'b0; end
+        else begin
+            logic [47:0] e;
+            e = 48'd0;
+            if (str[0] && csr[0][6] && ne[0] != 48'd0) e = ne[0];
+            if (str[1] && csr[1][6] && ne[1] != 48'd0 && (e == 48'd0 || ne[1] < e)) e = ne[1];
+            next_event <= e;
+            ph3_d <= ph == 2'd3;
+        end
 
     task automatic put(input st_t x);
         str <= x.str;
