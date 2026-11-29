@@ -1,0 +1,66 @@
+diff --git a/src/mame/cpu/sh7042.cpp b/src/mame/cpu/sh7042.cpp
+index b9e9db6..fce9eab 100644
+--- a/src/mame/cpu/sh7042.cpp
++++ b/src/mame/cpu/sh7042.cpp
+@@ -431,3 +431,12 @@ void sh7042_device::state(state_io &s)
+ 		if (sh_sci_device *p = m_sci[i].lookup())
+ 			p->state(s);
+ }
++
++// synthcores MU2000 Y2: the peripheral HDL check (cores/mu2000/ref/sh2_cosim.cpp)
++void (*g_y2_port_read)(int, u32) = nullptr;
++void (*g_y2_port_write)(int, u32) = nullptr;
++void sh7042_device::y2_port_state(u32 *o)
++{
++	o[0] = m_porta->dr_now(); o[1] = m_porta->io_now(); o[2] = m_porte->dr_now(); o[3] = m_porte->io_now();
++	o[4] = m_pcf_ah; o[5] = m_pcf_al; o[6] = m_pcf_b; o[7] = m_pcf_c; o[8] = m_pcf_e; o[9] = m_pcf_if;
++}
+diff --git a/src/mame/cpu/sh7042.h b/src/mame/cpu/sh7042.h
+index 6dbd4df..b12c6bf 100644
+--- a/src/mame/cpu/sh7042.h
++++ b/src/mame/cpu/sh7042.h
+@@ -25,6 +25,8 @@
+ // synthcores MU2000 Y2: the peripheral HDL check sees the SCI transmit lines and receive line changes
+ extern void (*g_y2_sci_tx)(int sci, int state);
+ extern void (*g_y2_sci_rx)(int sci, int state);
++extern void (*g_y2_port_read)(int port, u32 value);   // port16 index, or 16 + port32 index
++extern void (*g_y2_port_write)(int port, u32 value);  // port16 index: the value the port drives (dr & io)
+ 
+ class sh7042_device : public sh2_device
+ {
+@@ -79,9 +81,11 @@ public:
+ 	// 実行ループ用。次に周辺を動かすサイクル数（0 なら予定なし）
+ 	u64 event_cycles() const { return m_event_cycles; }
+ 	u16 do_read_adc(int port) { return m_read_adc[port](); }
+-	u16 do_read_port16(int port) { return m_read_port16[port](); }
+-	void do_write_port16(int port, u16 data, u16 ddr) { m_write_port16[port](0, data, ddr); }
+-	u32 do_read_port32(int port) { return m_read_port32[port](); }
++	u16 do_read_port16(int port) { const u16 v = m_read_port16[port](); if (g_y2_port_read) g_y2_port_read(port, v); return v; }   // synthcores MU2000 Y2: hook
++	void do_write_port16(int port, u16 data, u16 ddr) { if (g_y2_port_write) g_y2_port_write(port, data); m_write_port16[port](0, data, ddr); }   // synthcores MU2000 Y2: hook
++	u32 do_read_port32(int port) { const u32 v = m_read_port32[port](); if (g_y2_port_read) g_y2_port_read(16 + port, v); return v; }   // synthcores MU2000 Y2: hook
++	// synthcores MU2000 Y2: port A and E registers and the PFC registers the check compares
++	void y2_port_state(u32 *o);
+ 	// S-MU2000: ポート A の向きを外から見る（ダイヤルの配線調べ）
+ 	u32 porta_io() const { return m_porta->io_now(); }
+ 	void do_write_port32(int port, u32 data, u32 ddr) { m_write_port32[port](0, data, ddr); }
+diff --git a/src/mame/cpu/sh_port.h b/src/mame/cpu/sh_port.h
+index 1dc860d..d6252a7 100644
+--- a/src/mame/cpu/sh_port.h
++++ b/src/mame/cpu/sh_port.h
+@@ -21,6 +21,8 @@ class sh7042_device;
+ 
+ class sh_port16_device : public device_t {
+ public:
++	u16 dr_now() const { return m_dr; }   // synthcores MU2000 Y2
++	u16 io_now() const { return m_io; }
+ 	// 状態の保存と復元（src/state.h）
+ 	void state(state_io &s);
+ 
+@@ -53,6 +55,7 @@ protected:
+ 
+ class sh_port32_device : public device_t {
+ public:
++	u32 dr_now() const { return m_dr; }   // synthcores MU2000 Y2
+ 	// 状態の保存と復元（src/state.h）
+ 	void state(state_io &s);
+ 

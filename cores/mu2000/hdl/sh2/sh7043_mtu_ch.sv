@@ -37,7 +37,8 @@ module sh7043_mtu_ch #(
     input  logic        op_enable,
     output logic [15:0] rdata,
     output logic [5:0]  raise,       // this op raised: TGIA-D, TCIV (bit 4)
-    output logic [47:0] event_time
+    output logic [47:0] event_time,
+    output logic        req          // the op calls the CPU's internal_update (recalc_event from a write: active, event changed)
 );
     typedef struct packed {
         logic [7:0]  tcr, tmdr, tior, tier, tsr;
@@ -228,6 +229,7 @@ module sh7043_mtu_ch #(
         end
         rdata = rd;
         raise = rs;
+        req = op_valid && (op_kind == 4'd1 || op_kind == 4'd3) && s.active && s.ev != st.ev;
         st_next = s;
     end
 
