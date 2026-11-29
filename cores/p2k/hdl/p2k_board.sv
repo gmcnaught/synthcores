@@ -47,6 +47,7 @@ module p2k_board #(
     // MIDI (clk_cpu): UART1
     input  logic        midi_rxd,
     output logic        midi_txd,
+    output logic        midi_rx_full,     // UART1 receive FIFO full: p2k_midi starts no byte
 
     // SIMM images loaded (clk_sys), in 16-bit words
     input  logic [24:0] big_words [4],
@@ -170,7 +171,7 @@ module p2k_board #(
     p2k_cpu cpu (
         .clk(clk_cpu), .ce_sys, .reset_n(cpu_rst_n),
         .addr(a), .busstate(bs), .ext_req(), .ext_sel, .ext_ack, .uds, .lds, .dout(cpu_dout), .ext_din,
-        .u1_rxd(midi_rxd), .u2_rxd(1'b1), .u1_txd(midi_txd), .u2_txd(),
+        .u1_rxd(midi_rxd), .u2_rxd(1'b1), .u1_txd(midi_txd), .u2_txd(), .u1_rx_full(midi_rx_full),
         .pp_in(8'hff), .pp_out(), .pp_ddr(), .mbar_out(),
         .cpu_ena(1'b1), .ipl_mask(1'b0), .warp_level(3'd0), .ipl_raw(), .vbr_out(),
         .pc_out(pc), .opc_pc(), .kdbg(), .endopc(), .irq_take()
