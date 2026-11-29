@@ -1,0 +1,15 @@
+# Standalone Quartus check of the MU2000's two SWP30s, both chips on one datapath (NCHIP = 2), with both MEGs, on the DE10-Nano's
+# Cyclone V: fit, resources and timing only; all pins virtual. winbuild_syn.sh swp30_pair_syn.
+set_global_assignment -name FAMILY "Cyclone V"
+set_global_assignment -name DEVICE 5CSEBA6U23I7
+set_global_assignment -name TOP_LEVEL_ENTITY swp30
+set_parameter -name NCHIP 2
+set_global_assignment -name SEARCH_PATH ../../hdl/swp30
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/swp30/swp30_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/swp30/swp30_meg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/swp30/swp30.sv
+set_global_assignment -name SDC_FILE syn50.sdc
+set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_instance_assignment -name VIRTUAL_PIN ON -to *
+set_instance_assignment -name VIRTUAL_PIN OFF -to clk

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The reference SWP30 (ref/swp30) alone on a stimulus (tools/swp30_stimgen.py).
-//   swp30_replay WAVE STIM OUT.raw [--stats] [--coverage]
+//   swp30_replay WAVE STIM OUT.raw [--stats] [--coverage] [--sintab FILE] [--meg-skip]
 // OUT.raw: per sample 98 int32: the 64 voice outputs, the 32 mixer outputs (MELO 0-15, MEG sends
 // 16-31), the DAC pair. Reads print as "read <n> <addr> <value>" on stdout. --stats prints the
 // wave-memory reads and reverb-RAM accesses per sample (mean, max) on stderr; --coverage counts the
@@ -8,15 +8,29 @@
 #include "swp30_probe.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: %s WAVE STIM OUT.raw [--stats]\n", argv[0]); return 2; }
-    bool stats = false, cov = false;
+    bool stats = false, cov = false, megskip = false;
+    const char *stfile = nullptr;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--stats")) stats = true;
         if (!strcmp(argv[i], "--coverage")) cov = true;
+        if (!strcmp(argv[i], "--meg-skip")) megskip = true;
+        if (!strcmp(argv[i], "--sintab") && i + 1 < argc) stfile = argv[++i];
     }
+    // the sine table: the 64 KB table, or S-MU2000's stand-in (as sim/swp30_bench.cpp)
+    std::vector<uint16_t> sintab(0x8000);
+    if (stfile) {
+        FILE *sf = fopen(stfile, "rb");
+        if (!sf || fread(sintab.data(), 2, 0x8000, sf) != 0x8000) { fprintf(stderr, "%s: not a 64 KB table\n", stfile); return 1; }
+        fclose(sf);
+    } else
+        for (int i = 0; i < 0x8000; i++)
+            sintab[i] = uint16_t(std::min(65535.0, std::round(0x8000 + std::sin((i + 0.5) / 0x8000 * 3.14159265358979323846 / 2) * 0x7fff)));
+    if (!megskip) setenv("SMU2000_MEG_SKIP", "0", 1);
     std::map<std::string, uint64_t> cv;
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 1; }
@@ -30,6 +44,7 @@ int main(int argc, char **argv) {
     FILE *o = fopen(argv[3], "wb");
     if (!o) { perror(argv[3]); return 1; }
     auto *chip = new RefChip(wave.data(), wave.size());
+    chip->dev.set_sintab(sintab.data(), sintab.size());
     using WS = flat_space<25, 2, -2>;
     using RS = flat_space<18, 1, -1>;
     uint64_t maxw = 0, maxr = 0, sumw = 0, sumr = 0;
