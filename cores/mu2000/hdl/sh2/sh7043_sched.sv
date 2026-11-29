@@ -31,8 +31,8 @@ module sh7043_sched (
     output logic        busy,
     output logic [47:0] event_time
 );
-    logic pending_req, recompute;
-    logic [47:0] evt;
+    logic pending_req, recompute, recompute2;
+    logic [47:0] evt, m01, m23, m45;
 
     function automatic logic [47:0] earliest(input logic [47:0] a, input logic [47:0] b);
         if (a == 48'd0) return b;
@@ -40,11 +40,11 @@ module sh7043_sched (
         return a < b ? a : b;
     endfunction
 
-    wire [47:0] next_min = earliest(earliest(earliest(ev_adc0, ev_adc1), earliest(ev_cmt, ev_mtu)), earliest(ev_sci0, ev_sci1));
+    // the units' earliest next event, in two steps (three pairs, then the three)
     wire due = top && evt != 48'd0 && now >= evt;
 
-    assign busy = recompute || pending_req || due;
-    assign cu_valid = step && !recompute && (due || pending_req);
+    assign busy = recompute || recompute2 || pending_req || due;
+    assign cu_valid = step && !recompute && !recompute2 && (due || pending_req);
     assign cu_at_now = due;
     assign event_time = evt;
 
@@ -52,11 +52,19 @@ module sh7043_sched (
         if (!rst_n) begin
             pending_req <= 1'b0;
             recompute <= 1'b0;
+            recompute2 <= 1'b0;
             evt <= 48'd0;
+            m01 <= 48'd0; m23 <= 48'd0; m45 <= 48'd0;
         end else if (step) begin
             if (recompute) begin
-                evt <= next_min;
+                m01 <= earliest(ev_adc0, ev_adc1);
+                m23 <= earliest(ev_cmt, ev_mtu);
+                m45 <= earliest(ev_sci0, ev_sci1);
                 recompute <= 1'b0;
+                recompute2 <= 1'b1;
+            end else if (recompute2) begin
+                evt <= earliest(earliest(m01, m23), m45);
+                recompute2 <= 1'b0;
             end else if (due || pending_req) begin
                 // an event first (the reference fires it at the top of the cycle); a request
                 // pending with it is the same catch-up's work

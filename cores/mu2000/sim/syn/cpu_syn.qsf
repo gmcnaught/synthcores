@@ -1,0 +1,31 @@
+# Standalone Quartus check of the MU2000's CPU side (hdl/mu2000_cpu.sv: srg320's SH-2 with the
+# MU2000 register file, the SH7043's peripherals, the SCI4 and the board I/O) on the DE10-Nano's
+# Cyclone V at 50 MHz: fit, resources and timing only; all pins virtual. winbuild_syn.sh cpu_syn.
+set_global_assignment -name FAMILY "Cyclone V"
+set_global_assignment -name DEVICE 5CSEBA6U23I7
+set_global_assignment -name TOP_LEVEL_ENTITY mu2000_cpu
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/core/SH_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/SH7604/SH7604_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/core/SH_mem.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh2_regfile_1ce.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/core/SH_core.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/SH7604/MULT.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_cmt.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_intc.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_mtu_ch.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_mtu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_sci_ch.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_adc_ms.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_port.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_bsc.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_sched.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_periph.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/synthframe/hdl/panel/synthframe_hd44780.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/mu2000_board_io.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/mu2000_sci4.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/mu2000_cpu.sv
+set_global_assignment -name SDC_FILE syn50.sdc
+set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_instance_assignment -name VIRTUAL_PIN ON -to *
+set_instance_assignment -name VIRTUAL_PIN OFF -to clk

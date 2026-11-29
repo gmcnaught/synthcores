@@ -191,16 +191,33 @@ struct periph_check {
 	std::FILE *log = nullptr;                    // MU2000_COSIM_PERIPH_LOG
 
 	bool sched = false;                          // MU2000_COSIM_SCHED: the HDL scheduler makes the catch-ups
+	bool hwint = false;                          // MU2000_COSIM_HWINT: the HDL INTC takes the HDL units' raises and IRQ0/1
 	u64 n_sched = 0, n_ref_cu = 0;
 	void init()
 	{
 		m.sched_step = 0;
+		m.hw_int = hwint;
+		m.bq_valid = 0;
 		m.brd_valid = 0;
 		m.s4_valid = 0;
 		m.clk = 0; m.rst_n = 1; m.tick = 0; m.x_op_valid = 0; m.now = 0;
 		m.eval(); m.rst_n = 0; m.eval(); m.rst_n = 1; m.eval();
 	}
 	void clock() { m.clk = 1; m.eval(); m.clk = 0; m.eval(); }
+	// clocks while a unit catches up: an SCI's divider phase (no operation), BSC refreshes (the query held)
+	u64 n_busy = 0;
+	void settle()
+	{
+		for (int i = 0; i < 256; i++) {
+			m.now = now; m.tick = 0; m.x_op_valid = 0; m.brd_valid = 0; m.s4_valid = 0; m.sched_step = 0;
+			m.eval();
+			if (!m.periph_busy) return;
+			collect();
+			clock();
+			n_busy++;
+		}
+		std::fprintf(stderr, "periph check: a unit stayed busy at cycle %llu\n", (unsigned long long)now);
+	}
 	// the units' interrupt raises on this clock (an operation's, or a scheduler catch-up's)
 	void collect()
 	{
@@ -229,6 +246,7 @@ struct periph_check {
 		if (!sched) return;
 		m.sched_top = top;
 		for (int i = 0; i < 64; i++) {
+			settle();
 			m.now = now; m.tick = 0; m.x_op_valid = 0; m.brd_valid = 0;
 			m.eval();
 			if (!m.sched_busy) return;
@@ -244,10 +262,12 @@ struct periph_check {
 	void advance(u64 to)
 	{
 		while (now < to) {
+			settle();
 			m.now = now; m.tick = 1; m.x_op_valid = 0;
 			clock();
 			m.tick = 0;
 			now++;
+			settle();
 			s4_timers();  // the top of the next cycle: the machine timers first, then the events
 			pump(true);
 		}
@@ -257,6 +277,7 @@ struct periph_check {
 	       bool state = false, bool size8 = false)
 	{
 		advance(at);
+		settle();
 		m.now = now; m.tick = 0;
 		m.x_op_valid = 1; m.x_op_kind = kind; m.x_op_at_now = at_now; m.op_addr = addr; m.op_wdata = wdata; m.op_wmask = wmask;
 		m.op_vec = vec; m.op_line = line; m.op_state = state; m.op_size8 = size8;
@@ -270,13 +291,14 @@ struct periph_check {
 			}
 		}
 		m.eval();
-		const u16 rd = m.rdata;
 		const unsigned irq = m.cmt_irq;
 		const unsigned r0 = m.mtu_raise0, r1 = m.mtu_raise1, r3 = m.mtu_raise3;
 		const unsigned s0 = m.sci_raise0, s1 = m.sci_raise1;
 		collect();
 		clock();
 		m.x_op_valid = 0;
+		settle();                 // the units' later clocks (MTU, CMT); then the read's value
+		const u16 rd = m.rdata_q;
 		pump();
 		n_ops++;
 		if (log)
@@ -297,13 +319,20 @@ struct periph_check {
 	unsigned cost(u64 at, u32 addr, int size, bool wr)
 	{
 		advance(at);
+		settle();
 		m.now = now; m.tick = 0;
-		m.x_op_valid = 1; m.x_op_kind = 7; m.x_op_at_now = 0; m.op_addr = addr; m.op_wdata = 0; m.op_wmask = u16(size);
-		m.op_state = wr;
+		m.x_op_valid = 0; m.bq_valid = 1; m.bq_addr = addr; m.bq_size = unsigned(size); m.bq_wr = wr;
 		m.eval();
-		const unsigned c = m.bsc_cost;
+		for (int i = 0; i < 256 && m.bsc_hold; i++) {   // refreshes due first, one a clock
+			clock();
+			m.eval();
+			n_busy++;
+		}
+		clock();                  // the query's first clock
+		m.bq_valid = 0;
+		m.eval();
+		const unsigned c = m.bsc_cost;   // its cost, on the second
 		clock();
-		m.x_op_valid = 0;
 		n_costs++;
 		return c;
 	}
@@ -313,18 +342,21 @@ struct periph_check {
 	u8 s4(unsigned kind, unsigned off, u8 data, u64 at)
 	{
 		advance(at);
+		settle();
 		m.now = now; m.tick = 0; m.x_op_valid = 0; m.brd_valid = 0;
 		m.s4_valid = 1; m.s4_kind = kind; m.s4_off = off; m.s4_data = data;
 		m.eval();
-		const u8 r = m.s4_rdata;
 		clock();
 		m.s4_valid = 0;
+		settle();                 // the SCI4 takes the operation a clock later; then its read value
+		const u8 r = m.s4_rdata;
 		n_s4++;
 		return r;
 	}
 	void s4_timers()
 	{
 		for (int i = 0; i < 64; i++) {
+			settle();
 			m.now = now; m.tick = 0; m.x_op_valid = 0; m.brd_valid = 0; m.s4_valid = 0;
 			m.eval();
 			if (!m.s4_due) return;
@@ -340,6 +372,7 @@ struct periph_check {
 	u16 brd(unsigned kind, u32 addr, u16 data, u64 at)
 	{
 		advance(at);
+		settle();
 		m.now = now; m.tick = 0; m.x_op_valid = 0;
 		m.brd_valid = 1; m.brd_kind = kind; m.brd_addr = addr & 0xffffff; m.brd_data = data;
 		m.eval();
@@ -415,10 +448,13 @@ struct cosim {
 	u32 cur_seq = 0;
 	bool cur_bad = false;
 
+	// one CPU cycle: one clock with CE (the MU2000's register file, hdl/sh2/sh2_regfile_1ce.sv, writes
+	// both ports on the CE clock); MU2000_COSIM_CE2=1 adds a clock with CE low, as the Saturn drives it
+	const bool ce2 = [] { const char *e = std::getenv("MU2000_COSIM_CE2"); return e && *e == '1'; }();
 	void clock()
 	{
 		top.ce = 1; top.clk = 1; top.eval(); top.clk = 0; top.eval();
-		top.ce = 0; top.clk = 1; top.eval(); top.clk = 0; top.eval();
+		if (ce2) { top.ce = 0; top.clk = 1; top.eval(); top.clk = 0; top.eval(); }
 	}
 
 	void reset()
@@ -483,12 +519,21 @@ static void intc_raise_hook(int vec)
 {
 	if (!g_cosim || !g_cosim->pc) return;
 	if (checked_vec(vec)) g_cosim->pc->ref_vec[vec & 255]++;
+	if (g_cosim->pc->hwint && checked_vec(vec)) return;   // the HDL INTC takes the HDL unit's own raise
 	g_cosim->pc->op(3, false, 0, 0, 0, g_now_hook(), unsigned(vec));
 }
 static void intc_line_hook(int line, int state)
 {
 	if (!g_cosim || !g_cosim->pc) return;
 	if (line >= 0 && line < 3) g_cosim->pc->ref_line[line] = state != 0;
+	if (g_cosim->pc->hwint && (line == 0 || line == 1)) {   // driven by the HDL SCI4
+		if (g_cosim->pc->log) {
+			g_cosim->pc->m.eval();
+			std::fprintf(g_cosim->pc->log, "%llu ref IRQ%d=%d (HDL at %llu: SCI4 irq %x)\n", (unsigned long long)g_now_hook(), line, state,
+			             (unsigned long long)g_cosim->pc->now, unsigned(g_cosim->pc->m.s4_irq));
+		}
+		return;
+	}
 	g_cosim->pc->op(4, false, 0, 0, 0, g_now_hook(), 0, unsigned(line), state != 0);
 }
 static void intc_taken_hook(int vec) { if (g_cosim && g_cosim->pc) g_cosim->pc->op(5, false, 0, 0, 0, g_now_hook(), unsigned(vec)); }
@@ -533,6 +578,8 @@ static void sci_tx_hook(int sci, int state)
 static void sci_rx_hook(int sci, int state)
 {
 	if (!g_cosim || !g_cosim->pc) return;
+	// the Y4 replay bench (sim/mu2000_cpu_bench.cpp) applies MIDI-in line changes from the trace
+	if (g_cosim->trace) std::fprintf(g_cosim->trace, "M %llu %d %d\n", (unsigned long long)g_now_hook(), sci & 1, state != 0);
 	g_cosim->pc->op(6, false, 0, 0, 0, g_now_hook(), 0, unsigned(sci & 1), state != 0);
 	// MIDI in comes at the top of a cycle (the run loop's midi_step): with patch 0009 an event it
 	// makes due fires there, before the CPU's cycle
@@ -612,8 +659,9 @@ static void cosim_report()
 		if (p.sched)
 			std::fprintf(stderr, "periph scheduler: %llu steps; the reference made %llu catch-ups\n", (unsigned long long)p.n_sched,
 			             (unsigned long long)p.n_ref_cu);
-		std::fprintf(stderr, "periph BSC: %llu bus costs compared, refreshes HDL %u reference %llu\n", (unsigned long long)p.n_costs,
-		             unsigned(const_cast<periph_check &>(p).m.bsc_n_refresh), (unsigned long long)g_cosim->bt.n_refresh);
+		std::fprintf(stderr, "periph BSC: %llu bus costs compared, refreshes HDL %u reference %llu; %llu catch-up clocks (BSC, SCI phase)\n",
+		             (unsigned long long)p.n_costs, unsigned(const_cast<periph_check &>(p).m.bsc_n_refresh),
+		             (unsigned long long)g_cosim->bt.n_refresh, (unsigned long long)p.n_busy);
 		std::fprintf(stderr, "periph check: %llu operations, %llu reads compared, CMI raises HDL %llu/%llu reference %llu/%llu, "
 		             "MTU raises %llu, SCI raises %llu, SCI tx edges %llu/%llu, %llu mismatches\n", (unsigned long long)p.n_ops, (unsigned long long)p.n_reads,
 		             (unsigned long long)p.hdl_irq[0], (unsigned long long)p.hdl_irq[1],
@@ -646,6 +694,7 @@ void sh2_device::cosim_reset()
 		c.pc = std::make_unique<periph_check>();
 		c.pc->init();
 		if (const char *e2 = std::getenv("MU2000_COSIM_SCHED"); e2 && *e2 && *e2 != '0') c.pc->sched = true;
+		if (const char *e3 = std::getenv("MU2000_COSIM_HWINT"); e3 && *e3 && *e3 != '0') { c.pc->hwint = true; c.pc->m.hw_int = 1; }
 		if (const char *l = std::getenv("MU2000_COSIM_PERIPH_LOG"); l && *l)
 			c.pc->log = std::fopen(l, "w");
 		g_y2_cmt_irq = cmt_irq_hook;
@@ -682,6 +731,9 @@ void sh2_device::cosim_run()
 				lp.pop_front();
 				static_cast<sh7042_device *>(this)->sci(k)->do_rx_w(v);
 			}
+			// the HDL at this cycle's top too (its due events fire there, as the reference's run loop
+			// fired them before this cycle), so the INTC request compares like for like
+			if (c.pc->hwint) c.pc->advance(now);
 			cosim_periph_compare("cycle start");
 		}
 		// interrupt request from S-MU2000's INTC, compared with the core's mask
