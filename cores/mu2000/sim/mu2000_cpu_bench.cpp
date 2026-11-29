@@ -135,6 +135,11 @@ int main(int argc, char **argv)
         "interrupt taken", "a unit's later clocks (busy)", "INTC settling", "refresh hold", "waiting for the BSC cost",
         "waiting for memory data", "memory port busy (new read)", "on-chip RAM read", "pacer (run low)", "other"};
     uint64_t prof[P_N] = {};
+    uint64_t n_trim = 0;              // operations a registers-only unit could not answer
+    uint64_t cost_by[16][16] = {};
+    uint64_t busy_by[9] = {};          // busy clocks by unit (several may be busy at once)
+    uint64_t ops_by[8] = {};           // peripheral operations by kind
+    static const char *bname[9] = {"input stage", "SCI0", "SCI1", "MTU", "CMT", "A/D 0", "A/D 1", "BSC", "SCI4"};   // BSC-cost waits by area (address bits 26-24, 11 on-chip peripherals) and lower bound
     std::vector<uint32_t> per_sample;            // clocks each sample's CPU cycles took
     uint64_t debt = 0, sample_end = 0, sample_clocks = 0;
     auto next_boundary = [&]() { debt += 28000000; const uint64_t c = debt / 44100; debt -= c * 44100; sample_end += c; };
@@ -241,12 +246,26 @@ int main(int argc, char **argv)
             else if (!top.run) k = P_RUN;
             else if (r->mu2000_cpu__DOT__rf_go || r->mu2000_cpu__DOT__bsc_hold) k = P_REFRESH;
             else if (r->mu2000_cpu__DOT__new_acc) k = P_MEMPORT;
-            else if (r->mu2000_cpu__DOT__bus_req && !r->mu2000_cpu__DOT__c_known) k = P_COST;
+            else if (r->mu2000_cpu__DOT__bus_req && !r->mu2000_cpu__DOT__c_known) {
+                k = P_COST;
+                const uint32_t ra = r->mu2000_cpu__DOT__r_addr;
+                const int ar = ra >= 0xfffff000u ? 13 : ra >= 0xffff8000u ? 11 : int((ra >> 24) & 7);
+                cost_by[ar][r->mu2000_cpu__DOT__r_lb & 15]++;
+            }
             else if (r->mu2000_cpu__DOT__bus_req && r->mu2000_cpu__DOT__r_onram && !r->mu2000_cpu__DOT__rd_have) k = P_ONRAM;
             else if (r->mu2000_cpu__DOT__bus_req) k = P_MEMDATA;
             else k = P_OTHER;
             prof[k]++;
             sample_clocks++;
+            if (k == P_BUSY) {
+                const bool b[9] = {bool(r->mu2000_cpu__DOT__periph__DOT__xr_valid), bool(r->mu2000_cpu__DOT__periph__DOT__sci_busy0),
+                                   bool(r->mu2000_cpu__DOT__periph__DOT__sci_busy1), bool(r->mu2000_cpu__DOT__periph__DOT__mtu_busy),
+                                   bool(r->mu2000_cpu__DOT__periph__DOT__cmt_busy), bool(r->mu2000_cpu__DOT__periph__DOT__adc_busy0),
+                                   bool(r->mu2000_cpu__DOT__periph__DOT__adc_busy1), bool(r->mu2000_cpu__DOT__periph__DOT__bsc_busy),
+                                   bool(r->mu2000_cpu__DOT__s4_busy)};
+                for (int u = 0; u < 9; u++) if (b[u]) busy_by[u]++;
+            }
+            if (r->mu2000_cpu__DOT__x_valid) ops_by[r->mu2000_cpu__DOT__x_kind & 7]++;
         }
         if (clocks < uint64_t(debug_clocks))
             std::fprintf(stderr, "clk %llu now %llu st %d ce %d tick %d bus_req %d a %08x ba %x wr %d rem %u in_acc %d dev %d rdh %d mreq %d mack %d wait %d hold %d q %u creq %d mbusy %d sleep %d pc %08x\n",
@@ -278,7 +297,12 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "unknown access near cycle %llu: %08x\n", (unsigned long long)top.now, unsigned(rp->mu2000_cpu__DOT__key_a));
             unknown_seen = true;
         }
+        if (rp->mu2000_cpu__DOT__p_trim) {
+            if (!n_trim) std::fprintf(stderr, "trimmed unit's operation near cycle %llu: %08x\n", (unsigned long long)top.now, unsigned(rp->mu2000_cpu__DOT__key_a));
+            n_trim++;
+        }
     }
+    std::fprintf(stderr, "trimmed units' operations: %llu\n", (unsigned long long)n_trim);
     std::fprintf(stderr, "mu2000_cpu_bench: %llu cycles in %llu clocks (%.3f a cycle), %llu device accesses compared, "
                  "%llu memory requests, %llu mismatches\n", (unsigned long long)top.now, (unsigned long long)clocks,
                  top.now ? double(clocks) / double(top.now) : 0.0, (unsigned long long)n_acc, (unsigned long long)n_mem,
@@ -287,6 +311,13 @@ int main(int argc, char **argv)
     std::fprintf(stderr, "profile (clocks, share):\n");
     for (int k = 0; k < P_N; k++)
         if (prof[k]) std::fprintf(stderr, "  %-40s %12llu  %6.2f%%\n", pname[k], (unsigned long long)prof[k], 100.0 * double(prof[k]) / double(clocks));
+    for (int ar = 0; ar < 16; ar++)
+        for (int lb = 0; lb < 16; lb++)
+            if (cost_by[ar][lb]) std::fprintf(stderr, "  BSC-cost wait: area %2d, lower bound %2d: %llu\n", ar, lb, (unsigned long long)cost_by[ar][lb]);
+    for (int u = 0; u < 9; u++)
+        if (busy_by[u]) std::fprintf(stderr, "  busy clocks, %-12s %llu\n", bname[u], (unsigned long long)busy_by[u]);
+    for (int u = 0; u < 8; u++)
+        if (ops_by[u]) std::fprintf(stderr, "  peripheral operations, kind %d: %llu\n", u, (unsigned long long)ops_by[u]);
     if (!per_sample.empty()) {
         std::vector<uint32_t> v = per_sample;
         std::sort(v.begin(), v.end());

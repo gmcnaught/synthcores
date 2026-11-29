@@ -13,6 +13,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/srg320-sh/SH7
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_cmt.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_intc.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_mtu_ch.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_mtu_reg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_mtu.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_sci_ch.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_adc_ms.sv

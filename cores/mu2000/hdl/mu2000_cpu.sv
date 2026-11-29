@@ -170,7 +170,7 @@ module mu2000_cpu (
     logic [1:0]  sci_txd;
     logic [15:0] port_e_dr, port_e_io, ext_e;
     logic [3:0]  s4_irq, s4_irq_next;
-    logic        s4_valid, s4_due, s4_busy, p_busy;
+    logic        s4_valid, s4_due, s4_busy, p_busy, p_trim;
     logic [1:0]  s4_kind, b_kind;
     logic [7:0]  s4_rdata;
     logic        b_valid, lcd_4bit;
@@ -191,10 +191,10 @@ module mu2000_cpu (
         .brf_valid(rf_go), .bq_valid(q_pend), .bq_addr(q_addr), .bq_size(q_size), .bq_wr(q_wr), .bq_now(q_now),
         .bp_addr(acc_addr), .bp_size(acc_size), .bsc_lb,
         .sched_step, .sched_top, .sched_busy, .sched_event_time(),
-        .irq_line({6'd0, s4_irq_next[3], |s4_irq_next[1:0]}), .irq_line_en(8'h03)
+        .irq_line({6'd0, s4_irq_next[3], |s4_irq_next[1:0]}), .irq_line_en(8'h03), .trim(p_trim)
     );
     mu2000_sci4 sci4 (
-        .clk, .rst_n, .now, .op_valid(s4_valid), .op_kind(s4_kind), .op_off(x_addr[5:0]), .op_data(x_wdata[7:0]),
+        .clk, .rst_n, .op_valid(s4_valid), .op_kind(s4_kind), .op_off(x_addr[5:0]), .op_data(x_wdata[7:0]),
         .rdata(s4_rdata), .irq(s4_irq), .irq_next(s4_irq_next), .tick, .timers_due(s4_due), .busy(s4_busy)
     );
     mu2000_board_io board (
@@ -451,7 +451,7 @@ module mu2000_cpu (
             r_wr <= 1'b0; r_periph <= 1'b0; r_sci4 <= 1'b0; r_latch <= 1'b0; r_swp <= 1'b0; r_mem <= 1'b0; r_onram <= 1'b0;
         end else if (res_n) begin
             if (tick) now <= now + 48'd1;
-            if (lcd_4bit) unknown_access <= 1'b1;
+            if (lcd_4bit || p_trim) unknown_access <= 1'b1;
             // a memory request completes
             if (m_req && mem_ack) begin
                 m_req <= 1'b0;
@@ -487,7 +487,14 @@ module mu2000_cpu (
                                     mem_busy <= 1'b1; mem_is_rd <= 1'b1;
                                 end
                                 remaining <= 32'd0;
-                                if (!a_cost1) begin
+                                if (a_periph) begin
+                                    // an on-chip peripheral: no external bus and no refresh, so the
+                                    // cost is the lower bound (2 or 3 a bus cycle, as the BSC's query
+                                    // gives without changing its state); this clock was its first cycle
+                                    c_known <= 1'b1; remaining <= 32'(bsc_lb) - 32'd2;
+                                    if (int_ack) begin taken_vec <= int_vec; st <= S_POST; end
+                                    else st <= S_TOP;
+                                end else if (!a_cost1) begin
                                     // this clock was the first wait cycle; the BSC answers next clock
                                     q_pend <= 1'b1; c_known <= 1'b0; r_lb <= bsc_lb; kc <= 7'd1;
                                     q_addr <= acc_addr; q_size <= acc_size; q_wr <= core_wr; q_now <= now;

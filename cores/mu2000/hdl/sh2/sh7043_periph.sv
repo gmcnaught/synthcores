@@ -11,7 +11,9 @@
 // its divider phase) holds the next operation and tick; bsc_hold asks for the cost query to be
 // kept on (a refresh was made instead). The units' interrupt raises and the IRQ lines in
 // irq_line_en go to the INTC on the same edge (hw_int).
-module sh7043_periph (
+module sh7043_periph #(
+    parameter logic [2:0] MTU_FULL = 3'b001   // MTU channels 0, 1, 3 in full (else registers only: sh7043_mtu_reg.sv)
+) (
     input  logic        clk,
     input  logic        rst_n,
     input  logic [47:0] now,
@@ -74,7 +76,8 @@ module sh7043_periph (
     // IRQ0-7 from devices outside the chip (the board's SCI4: IRQ0, IRQ1), for the INTC on the
     // same edge as the device's change
     input  logic [7:0]  irq_line,
-    input  logic [7:0]  irq_line_en
+    input  logic [7:0]  irq_line_en,
+    output logic        trim             // a registers-only unit saw an operation it cannot answer
 );
 
     // The operation, registered on entry (an operation takes effect the clock after it is
@@ -172,12 +175,12 @@ module sh7043_periph (
         .op_kind, .op_at_now, .op_off(xr_addr[2:0]), .op_wdata(xr_wdata[7:0]), .op_rx(xr_state),
         .rdata(sci_rd1), .raise(sci_raise1), .txd(sci_txd[1]), .next_event(sci_next_event1), .req(sci_req1), .busy(sci_busy1), .dbg(sci_dbg1)
     );
-    sh7043_mtu mtu (
+    sh7043_mtu #(.FULL(MTU_FULL)) mtu (
         .clk, .rst_n, .now, .tick,
         .op_valid(op_valid && (op_kind == 3'd2 || (op_kind < 3'd2 && mtu_sel))), .op_kind(op_kind[1:0]), .op_at_now,
         .op_size8(xr_size8), .op_addr(xr_addr[11:0]), .op_wdata(xr_wdata), .op_wmask(xr_wmask),
         .rdata(mtu_rd), .raise0(mtu_raise0), .raise1(mtu_raise1), .raise3(mtu_raise3), .next_event(mtu_next_event), .req(mtu_req),
-        .busy(mtu_busy)
+        .busy(mtu_busy), .trim
     );
 
     sh7043_cmt cmt (
