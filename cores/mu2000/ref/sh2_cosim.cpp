@@ -197,6 +197,7 @@ struct periph_check {
 	{
 		m.sched_step = 0;
 		m.hw_int = hwint;
+		m.bq_valid = 0;
 		m.brd_valid = 0;
 		m.s4_valid = 0;
 		m.clk = 0; m.rst_n = 1; m.tick = 0; m.x_op_valid = 0; m.now = 0;
@@ -320,8 +321,7 @@ struct periph_check {
 		advance(at);
 		settle();
 		m.now = now; m.tick = 0;
-		m.x_op_valid = 1; m.x_op_kind = 7; m.x_op_at_now = 0; m.op_addr = addr; m.op_wdata = 0; m.op_wmask = u16(size);
-		m.op_state = wr;
+		m.x_op_valid = 0; m.bq_valid = 1; m.bq_addr = addr; m.bq_size = unsigned(size); m.bq_wr = wr;
 		m.eval();
 		for (int i = 0; i < 256 && m.bsc_hold; i++) {   // refreshes due first, one a clock
 			clock();
@@ -330,7 +330,7 @@ struct periph_check {
 		}
 		const unsigned c = m.bsc_cost;
 		clock();
-		m.x_op_valid = 0;
+		m.bq_valid = 0;
 		n_costs++;
 		return c;
 	}

@@ -13,6 +13,7 @@ verilator --cc --exe --build -j "$jobs" -O3 --x-assign fast --x-initial fast \
     -Wno-fatal -Wno-lint -Wno-style -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-UNOPTFLAT \
     --public-flat-rw --top-module mu2000_cpu -Mdir "$out" -o mu2000_cpu_bench \
     "$sh/core/SH_pkg.sv" "$sh/SH7604/SH7604_pkg.sv" "$core/hdl/sh2/sh2_regfile_1ce.sv" "$sh/core/SH_core.sv" \
-    "$sh/SH7604/MULT.sv" "$core"/hdl/sh2/sh7043_*.sv "$core/hdl/mu2000_board_io.sv" "$core/hdl/mu2000_sci4.sv" \
+    "$sh/SH7604/MULT.sv" "$core"/hdl/sh2/sh7043_*.sv "$core/../../modules/synthframe/hdl/panel/synthframe_hd44780.sv" \
+    "$core/hdl/mu2000_board_io.sv" "$core/hdl/mu2000_sci4.sv" \
     "$core/hdl/mu2000_cpu.sv" "$here/mu2000_cpu_bench.cpp" >&2
 echo "$out/mu2000_cpu_bench"

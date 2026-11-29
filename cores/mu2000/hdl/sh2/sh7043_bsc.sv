@@ -34,13 +34,24 @@ module sh7043_bsc (
     output logic [31:0] cost,        // query result
     output logic [31:0] n_refresh,
     output logic        hold,        // a query made a refresh instead: keep it on
+    // the cost query (its own port): an access of q_size bytes at q_addr starting at cycle q_now
+    input  logic        rf_valid,    // make the refresh that is due (an external access is waiting for it)
+    input  logic        q_valid,
+    input  logic [31:0] q_addr,
+    input  logic [2:0]  q_size,
+    input  logic        q_wr,
+    input  logic [47:0] q_now,
+    // a lower bound for an access the CPU is starting (p_addr, p_size): its cost is 3 or more
+    input  logic [31:0] p_addr,
+    input  logic [2:0]  p_size,
+    output logic        ge3,
     input  logic        tick,        // now moves on by one after this clock
     output logic        due_r        // a refresh is due (registered from the next state and time): an
                                      // external query will hold
 );
     typedef struct packed {
         logic [15:0] bcr1, bcr2, wcr1, wcr2, dcr, rtcsr, rtcnt, rtcor;
-        logic [63:0] bus_free, next_refresh;
+        logic [47:0] bus_free, next_refresh;   // cycles (the reference's u64; 2^48 cycles is 116 days)
         logic        last_cs3_read, row_open;
         logic [31:0] row;
         logic [31:0] n_refresh;
@@ -78,69 +89,77 @@ module sh7043_bsc (
         return 2'd3;
     endfunction
 
-    task automatic timer_reprogrammed(inout st_t s, input logic [63:0] t);
+    task automatic timer_reprogrammed(inout st_t s, input logic [47:0] t);
         logic [12:0] d;
         d = cks_div(s.rtcsr);
         if (d == 13'd0 || !s.rtcsr[1] || s.rtcsr[0]) s.next_refresh = '1;
-        else s.next_refresh = t + 64'(d) * (64'(s.rtcor) + 64'd1 - 64'(s.rtcnt));
+        else s.next_refresh = t + 48'(d) * 48'($signed({1'b0, s.rtcor}) + 18'sd1 - $signed({1'b0, s.rtcnt}));
     endtask
 
     // one CBR refresh, the earliest due (one iteration of the reference's bus_start loop)
     task automatic refresh_one(inout st_t s);
-        logic [63:0] r;
+        logic [47:0] r;
         r = (s.next_refresh > s.bus_free) ? s.next_refresh : s.bus_free;
-        s.bus_free = r + 64'd4 + 64'(s.dcr[13:12]);
+        s.bus_free = r + 48'd4 + 48'(s.dcr[13:12]);
         s.row_open = 1'b0;
         s.last_cs3_read = 1'b0;
-        s.next_refresh = s.next_refresh + 64'(cks_div(s.rtcsr)) * (64'(s.rtcor) + 64'd1);
+        s.next_refresh = s.next_refresh + 48'(cks_div(s.rtcsr)) * (48'(s.rtcor) + 48'd1);
         s.n_refresh = s.n_refresh + 32'd1;
     endtask
 
     // the first cycle the bus is free at or after q (the refreshes due by q are already made)
-    task automatic bus_start(inout st_t s, input logic [63:0] q, output logic [63:0] start);
+    task automatic bus_start(inout st_t s, input logic [47:0] q, output logic [47:0] start);
         start = (q > s.bus_free) ? q : s.bus_free;
     endtask
 
-    task automatic query(inout st_t s, input logic [31:0] a, input logic [2:0] size, input logic wr, output logic [31:0] c_out);
+    // n x the bus cycles of an access of `size` bytes on a bus `width` bytes wide (1, 2 or 4)
+    function automatic logic [2:0] ncyc(input logic [2:0] size, input logic [2:0] width);
+        return size > width ? (width == 3'd1 ? size : width == 3'd2 ? size >> 1 : 3'd1) : 3'd1;
+    endfunction
+    function automatic logic [31:0] times_n(input logic [31:0] v, input logic [2:0] n);   // n = 1, 2 or 4
+        return n == 3'd4 ? v << 2 : n == 3'd2 ? v << 1 : v;
+    endfunction
+
+    task automatic query(inout st_t s, input logic [31:0] a, input logic [2:0] size, input logic wr, input logic [47:0] qt,
+                         output logic [31:0] c_out);
         logic [3:0] ar;
-        logic [63:0] q, sstart;
+        logic [47:0] q, sstart, idle_end;
         logic [31:0] c;
         logic [2:0] width;
         logic [2:0] n;
         ar = area(a);
-        q = 64'(now);
+        q = qt;
         c_out = 32'd1;
         if (ar == 4'd10 || ar == 4'd12) return;
         if (ar == 4'd11) begin
             width = (a[11:0] >= 12'h1a0 && a[11:0] < 12'h1c0) ? 3'd1 : 3'd2;
-            n = size > width ? (width == 3'd1 ? size : size >> 1) : 3'd1;
+            n = ncyc(size, width);
             c_out = 32'(n) * 32'(periph_cycles(a));
             return;
         end
         bus_start(s, q, sstart);
-        c = 32'd0;
+        idle_end = s.bus_free + 48'(s.bcr2[15:14]);          // IW3 idle cycles after a CS3 read
         if (ar == 4'd4) begin
-            logic [2:0] w2;
-            logic [31:0] col, r;
-            logic [4:0] shift;
-            logic burst, rasd, hit;
-            w2 = s.dcr[3] ? 3'd4 : s.dcr[2] ? 3'd2 : 3'd1;
-            n = size > w2 ? (w2 == 3'd1 ? size : w2 == 3'd2 ? size >> 1 : 3'd1) : 3'd1;
+            // DRAM: the first bus cycle hits the open row or not; the rest of the access stays in
+            // its row (a hit with burst mode, else a full cycle each) -- the reference's loop
+            logic [31:0] col, full, r;
+            logic burst, rasd, hit0;
+            n = ncyc(size, s.dcr[3] ? 3'd4 : s.dcr[2] ? 3'd2 : 3'd1);
             col = 32'd2 + 32'(wr ? s.dcr[11:10] : s.dcr[9:8]);
-            shift = 5'd9 + 5'(s.dcr[1:0]);
-            r = {8'h00, a[23:0]} >> shift;
+            full = (32'd1 + 32'(s.dcr[15])) + (32'd1 + 32'(s.dcr[14])) + col;
+            case (s.dcr[1:0])
+                2'd0: r = {8'h00, a[23:0]} >> 9;
+                2'd1: r = {8'h00, a[23:0]} >> 10;
+                2'd2: r = {8'h00, a[23:0]} >> 11;
+                default: r = {8'h00, a[23:0]} >> 12;
+            endcase
             burst = s.dcr[5];
             rasd = s.dcr[4];
-            for (int i = 0; i < 4; i++) begin
-                if (i < n) begin
-                    hit = burst && s.row_open && s.row == r;
-                    c = c + (hit ? col : (32'd1 + 32'(s.dcr[15])) + (32'd1 + 32'(s.dcr[14])) + col);
-                    s.row = r;
-                    s.row_open = burst;
-                end
-            end
-            if (burst && !rasd) s.row_open = 1'b0;
-            if (s.last_cs3_read && sstart < s.bus_free + 64'(s.bcr2[15:14])) sstart = s.bus_free + 64'(s.bcr2[15:14]);
+            hit0 = burst && s.row_open && s.row == r;
+            c = (hit0 ? col : full) + (n == 3'd1 ? 32'd0 : times_n(burst ? col : full, n) - (burst ? col : full));
+            s.row = r;
+            s.row_open = burst && rasd;
+            if (s.last_cs3_read && sstart < idle_end) sstart = idle_end;
             s.last_cs3_read = 1'b0;
         end else begin
             logic [3:0] w;
@@ -148,21 +167,38 @@ module sh7043_bsc (
             if (ar == 4'd0) width = 3'd4;
             else if (s.bcr1[4 + ar[1:0]]) width = 3'd4;
             else width = s.bcr1[ar[1:0]] ? 3'd2 : 3'd1;
-            n = size > width ? (width == 3'd1 ? size : size >> 1) : 3'd1;
+            n = ncyc(size, width);
             w = s.wcr1[4 * ar[1:0] +: 4];
             ext = s.bcr2[ar[1:0]] ? 32'd2 : 32'd0;
-            c = 32'(n) * (32'd2 + 32'(w) + ext);
-            if (s.last_cs3_read && (ar != 4'd3 || wr))
-                if (sstart < s.bus_free + 64'(s.bcr2[15:14])) sstart = s.bus_free + 64'(s.bcr2[15:14]);
+            c = times_n(32'd2 + 32'(w) + ext, n);
+            if (s.last_cs3_read && (ar != 4'd3 || wr) && sstart < idle_end) sstart = idle_end;
             s.last_cs3_read = ar == 4'd3 && !wr;
         end
-        s.bus_free = sstart + 64'(c);
+        s.bus_free = sstart + 48'(c);
         c_out = 32'(sstart - q) + c;
     endtask
 
-    function automatic logic refresh_due(input st_t s);
-        return cks_div(s.rtcsr) != 13'd0 && s.next_refresh <= 64'(now);
+    function automatic logic refresh_due(input st_t s, input logic [47:0] t);
+        return cks_div(s.rtcsr) != 13'd0 && s.next_refresh <= t;
     endfunction
+
+    // cost >= 3 for certain (from the area and the wait settings alone; DRAM and single cycles
+    // of a two-cycle area are left to the query)
+    always_comb begin
+        logic [3:0] ar;
+        logic [2:0] width, n;
+        ar = area(p_addr);
+        ge3 = 1'b0;
+        if (ar == 4'd11) begin
+            width = (p_addr[11:0] >= 12'h1a0 && p_addr[11:0] < 12'h1c0) ? 3'd1 : 3'd2;
+            ge3 = ncyc(p_size, width) != 3'd1 || periph_cycles(p_addr) == 2'd3;
+        end else if (ar <= 4'd3) begin
+            if (ar == 4'd0) width = 3'd4;
+            else if (st.bcr1[4 + ar[1:0]]) width = 3'd4;
+            else width = st.bcr1[ar[1:0]] ? 3'd2 : 3'd1;
+            ge3 = ncyc(p_size, width) != 3'd1 || st.wcr1[4 * ar[1:0] +: 4] != 4'd0 || st.bcr2[ar[1:0]];
+        end
+    end
 
     function automatic logic external(input logic [31:0] a);
         logic [3:0] ar;
@@ -178,10 +214,15 @@ module sh7043_bsc (
         c = 32'd0;
         rd = 16'h0;
         hold = 1'b0;
-        if (op_valid && op_kind == 3'd7 && external(op_addr) && refresh_due(s)) begin
+        if (rf_valid && refresh_due(s, now)) begin
             refresh_one(s);
             hold = 1'b1;
-        end else if (op_valid) begin
+        end else if (q_valid && external(q_addr) && refresh_due(s, q_now)) begin
+            refresh_one(s);
+            hold = 1'b1;
+        end else if (q_valid)
+            query(s, q_addr, q_size, q_wr, q_now, c);
+        else if (op_valid) begin
             case (op_kind)
                 3'd0: case (op_addr[4:0])
                         5'h00: rd = s.bcr1;
@@ -206,9 +247,8 @@ module sh7043_bsc (
                         5'h10: s.rtcor = (s.rtcor & ~op_wmask) | (op_wdata & op_wmask);
                         default: ;
                     endcase
-                    if (op_addr[4:0] >= 5'h0c && op_addr[4:0] <= 5'h12) timer_reprogrammed(s, 64'(now) + 64'd1);
+                    if (op_addr[4:0] >= 5'h0c && op_addr[4:0] <= 5'h12) timer_reprogrammed(s, now + 48'd1);
                 end
-                3'd7: query(s, op_addr, op_size, op_write, c);
                 default: ;
             endcase
         end
@@ -221,7 +261,7 @@ module sh7043_bsc (
 
     always_ff @(posedge clk or negedge rst_n)
         if (!rst_n) due_r <= 1'b0;
-        else due_r <= cks_div(st_next.rtcsr) != 13'd0 && st_next.next_refresh <= 64'(tick ? now + 48'd1 : now);
+        else due_r <= cks_div(st_next.rtcsr) != 13'd0 && st_next.next_refresh <= (tick ? now + 48'd1 : now);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin

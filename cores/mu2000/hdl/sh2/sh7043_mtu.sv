@@ -67,7 +67,7 @@ module sh7043_mtu (
     logic [47:0] ev [3];
     logic [5:0]  rs [3];
     logic [2:0]  rq, bz;
-    assign busy = |bz;
+    assign busy = |bz || bz_d;
     genvar g;
     generate
     for (g = 0; g < 3; g++) begin : ch
@@ -108,10 +108,20 @@ module sh7043_mtu (
             12'h222: rdata = tcbr;
             default: rdata = 16'h0;
         endcase
-        next_event = 48'd0;
-        for (int k = 0; k < 3; k++)
-            if (ev[k] != 48'd0 && (next_event == 48'd0 || ev[k] < next_event)) next_event = ev[k];
     end
+
+    // the channels' earliest event, registered (busy covers the clock after a channel's change)
+    logic bz_d;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin next_event <= 48'd0; bz_d <= 1'b0; end
+        else begin
+            logic [47:0] e;
+            e = 48'd0;
+            for (int k = 0; k < 3; k++)
+                if (ev[k] != 48'd0 && (e == 48'd0 || ev[k] < e)) e = ev[k];
+            next_event <= e;
+            bz_d <= |bz;
+        end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin

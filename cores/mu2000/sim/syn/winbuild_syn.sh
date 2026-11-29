@@ -17,7 +17,7 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$OUT"
 SSH=(ssh -o BatchMode=yes -o ControlPath=none "$HOST")
-(cd "$ROOT" && COPYFILE_DISABLE=1 tar --no-xattrs -czf "$TMP/src.tgz" cores/mu2000/hdl cores/mu2000/sim/syn modules/srg320-sh)
+(cd "$ROOT" && COPYFILE_DISABLE=1 tar --no-xattrs -czf "$TMP/src.tgz" cores/mu2000/hdl cores/mu2000/sim/syn modules/srg320-sh modules/synthframe/hdl/panel)
 cat > "$TMP/remote.sh" <<REMOTE
 set -u
 W=/c/synthbuild/$ID

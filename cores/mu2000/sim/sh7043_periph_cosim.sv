@@ -46,6 +46,10 @@ module sh7043_periph_cosim (
     output logic [31:0] bsc_n_refresh,
     output logic        periph_busy,     // an SCI is recomputing its divider phase: hold operations and ticks
     output logic        bsc_hold,        // the BSC made a refresh instead of answering the cost query: keep it on
+    input  logic        bq_valid,        // the BSC's cost query (address, size, write, at now)
+    input  logic [31:0] bq_addr,
+    input  logic [2:0]  bq_size,
+    input  logic        bq_wr,
     // the board's I/O (hdl/mu2000_board_io.sv) on its own operation channel
     input  logic        brd_valid,
     input  logic [1:0]  brd_kind,
@@ -76,7 +80,8 @@ module sh7043_periph_cosim (
     );
     mu2000_board_io board (
         .clk, .rst_n, .now, .op_valid(brd_valid), .op_kind(brd_kind), .op_addr(brd_addr), .op_data(brd_data),
-        .keys(48'hffffffffffff), .rdata(brd_rdata), .leds(brd_leds), .d80()
+        .keys(48'hffffffffffff), .rdata(brd_rdata), .leds(brd_leds), .d80(),
+        .r_line(1'b0), .r_pos(5'd0), .r_row(3'd0), .r_code(), .r_cgbits(), .r_is_cg(), .r_cursor(), .lcd_on(), .lcd_4bit()
     );
     sh7043_periph u (
         .clk, .rst_n, .now, .tick, .x_op_valid, .x_op_kind, .x_op_at_now, .op_addr, .op_size8, .op_wdata, .op_wmask,
@@ -84,7 +89,8 @@ module sh7043_periph_cosim (
         .mtu_raise3, .mtu_next_event, .intc_level, .intc_vector, .sci_raise0, .sci_raise1, .sci_txd, .sci_next_event0,
         .sci_next_event1, .sci_dbg0, .sci_dbg1, .adc_in, .adc_raise, .adc_next_event0, .adc_next_event1, .port_ext_a,
         .port_ext_e, .port_a_dr, .port_a_io, .port_e_dr, .port_e_io, .port_pfc, .bsc_cost, .bsc_n_refresh, .periph_busy,
-        .bsc_hold, .hw_int, .sched_step, .sched_top, .sched_busy, .sched_event_time,
+        .bsc_hold, .bsc_due(), .brf_valid(1'b0), .bq_valid, .bq_addr, .bq_size, .bq_wr, .bq_now(now), .bp_addr(32'h0), .bp_size(3'd4), .bsc_ge3(),
+        .hw_int, .sched_step, .sched_top, .sched_busy, .sched_event_time,
         .irq_line({6'd0, s4_irq_next[3], |s4_irq_next[1:0]}), .irq_line_en(hw_int ? 8'h03 : 8'h00)
     );
 endmodule

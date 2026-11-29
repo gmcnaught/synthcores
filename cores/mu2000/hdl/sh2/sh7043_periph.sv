@@ -55,6 +55,15 @@ module sh7043_periph (
     output logic        periph_busy,     // an SCI is recomputing its divider phase: hold operations and ticks
     output logic        bsc_hold,        // the BSC made a refresh instead of answering the cost query: keep it on
     output logic        bsc_due,         // a refresh is due (registered): an external access's query will hold
+    input  logic        brf_valid,       // the BSC makes the refresh that is due
+    input  logic        bq_valid,        // the BSC's cost query (its own port; bsc_cost, bsc_hold)
+    input  logic [31:0] bq_addr,
+    input  logic [2:0]  bq_size,
+    input  logic        bq_wr,
+    input  logic [47:0] bq_now,
+    input  logic [31:0] bp_addr,         // an access starting now: is its cost 3 or more (bsc_ge3)
+    input  logic [2:0]  bp_size,
+    output logic        bsc_ge3,
     // the scheduler (MU2000_COSIM_SCHED): sched_step clocks carry its catch-ups instead of the
     // reference's (which the harness then does not send)
     input  logic        hw_int,          // the INTC takes the units' raises from the HDL (0: only as operations, for the Y2 check)
@@ -108,9 +117,11 @@ module sh7043_periph (
         else if (cmt_rd_late) rdata_q <= cmt_rd;
         else if (x_op_valid && x_op_kind == 3'd0) rdata_q <= rdata;
     sh7043_bsc bsc (
-        .clk, .rst_n, .now, .op_valid(op_valid && ((op_kind < 3'd2 && bsc_sel) || op_kind == 3'd7)), .op_kind,
+        .clk, .rst_n, .now, .op_valid(op_valid && op_kind < 3'd2 && bsc_sel), .op_kind,
         .op_addr, .op_wdata, .op_wmask, .op_size(op_wmask[2:0]), .op_write(op_state),
-        .rdata(bsc_rd), .cost(bsc_cost), .n_refresh(bsc_n_refresh), .hold(bsc_hold), .tick, .due_r(bsc_due)
+        .rdata(bsc_rd), .cost(bsc_cost), .n_refresh(bsc_n_refresh), .hold(bsc_hold), .tick, .due_r(bsc_due),
+        .rf_valid(brf_valid), .q_valid(bq_valid), .q_addr(bq_addr), .q_size(bq_size), .q_wr(bq_wr), .q_now(bq_now),
+        .p_addr(bp_addr), .p_size(bp_size), .ge3(bsc_ge3)
     );
     sh7043_port port (
         .clk, .rst_n, .op_valid(op_valid && op_kind < 3'd2 && port_sel), .op_kind(op_kind[0]),

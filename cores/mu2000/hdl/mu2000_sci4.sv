@@ -68,28 +68,24 @@ module mu2000_sci4 (
         c.expire = base + full_wait(c.div);
     endtask
 
-    // the earliest due timer (the reference's run_timers picks the earliest expiry first)
-    logic [1:0] due_ch;
-    logic       any_due;
-    always_comb begin
-        logic [47:0] best;
-        any_due = 1'b0; due_ch = 2'd0; best = NEVER;
-        for (int i = 0; i < 4; i++)
-            if (ch[i].expire != NEVER && ch[i].expire <= now && ch[i].expire < best) begin
-                best = ch[i].expire; due_ch = 2'(i); any_due = 1'b1;
-            end
-    end
-    // timers_due a clock ahead, from the state and the time after this clock
+    // timers_due and the earliest due channel a clock ahead, from the state and the time after
+    // this clock (a timer operation uses due_ch_r)
     logic due_r;
+    logic [1:0] due_ch_r;
     always_ff @(posedge clk or negedge rst_n)
-        if (!rst_n) due_r <= 1'b0;
+        if (!rst_n) begin due_r <= 1'b0; due_ch_r <= 2'd0; end
         else begin
-            logic [47:0] tn;
+            logic [47:0] tn, best;
             logic d;
+            logic [1:0] dc;
             tn = tick ? now + 48'd1 : now;
-            d = 1'b0;
-            for (int i = 0; i < 4; i++) if (nx[i].expire != NEVER && nx[i].expire <= tn) d = 1'b1;
+            d = 1'b0; dc = 2'd0; best = NEVER;
+            for (int i = 0; i < 4; i++)
+                if (nx[i].expire != NEVER && nx[i].expire <= tn && nx[i].expire < best) begin
+                    best = nx[i].expire; dc = 2'(i); d = 1'b1;
+                end
             due_r <= d;
+            due_ch_r <= dc;
         end
     assign timers_due = due_r;
 
@@ -158,16 +154,16 @@ module mu2000_sci4 (
                         endcase
                     end
                 end
-                2'd2: if (any_due) begin                              // tx_tick of the earliest due channel
+                2'd2: if (due_r) begin                              // tx_tick of the earliest due channel
                     logic [47:0] base;
                     logic [3:0] step;
-                    base = ch[due_ch].expire;
-                    nx[due_ch].expire = NEVER;
-                    step = nx[due_ch].tx_step;
-                    nx[due_ch].tx_step = step + 4'd1;
-                    if (step < 4'd9) nx[due_ch].expire = base + full_wait(nx[due_ch].div);
-                    else if (nx[due_ch].enable[1] && nx[due_ch].tdr_full) tx_start(nx[due_ch], base);
-                    else nx[due_ch].tx_active = 1'b0;
+                    base = ch[due_ch_r].expire;
+                    nx[due_ch_r].expire = NEVER;
+                    step = nx[due_ch_r].tx_step;
+                    nx[due_ch_r].tx_step = step + 4'd1;
+                    if (step < 4'd9) nx[due_ch_r].expire = base + full_wait(nx[due_ch_r].div);
+                    else if (nx[due_ch_r].enable[1] && nx[due_ch_r].tdr_full) tx_start(nx[due_ch_r], base);
+                    else nx[due_ch_r].tx_active = 1'b0;
                 end
                 default: ;
             endcase

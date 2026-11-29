@@ -9,6 +9,14 @@
 //
 //   mu2000_cpu_bench <mu2000_flash.bin> <trace> [--cycles N] [--lat L] [--max-mismatch K]
 //
+// Profile (always printed): every clock by what it was spent on (a CPU cycle, a held cycle after
+// an SWP30 write, or one of the stall causes below), and the clocks each 44.1 kHz sample's CPU
+// cycles took (28,000,000 / 44,100 cycles a sample, as S-MU2000's run_sample) against the
+// 1,133 clocks a sample has at 50 MHz, with the audio FIFO depth that would hide the overruns.
+// --memlog FILE writes each memory request as 5 bytes (address, little-endian u32; kind: bit 0 a
+// write, bits 1-3 the size, bits 4-5 the area: 0 ROM, 1 work RAM, 2 DRAM, 3 SWP30/other) for
+// tools/mu2000_cache_sim.py.
+//
 // Memory: program ROM 000000-3FFFFF (the 4 MB flash image), work RAM 400000-43FFFF and DRAM
 // 1000000-107FFFF, both zero at power-on as in the reference; a request is answered after L
 // clocks (default 2).
@@ -22,6 +30,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 namespace {
 struct rec { char kind; uint64_t cycle; int size; uint32_t addr, value; int sci, state; };
@@ -62,11 +71,13 @@ int main(int argc, char **argv)
     }
     uint64_t max_cycles = ~0ull;
     int lat = 2, max_mm = 10, debug_clocks = 0;
+    const char *memlog_path = nullptr;
     for (int i = 3; i < argc; i++) {
         if (!std::strcmp(argv[i], "--cycles") && i + 1 < argc) max_cycles = std::strtoull(argv[++i], nullptr, 0);
         else if (!std::strcmp(argv[i], "--lat") && i + 1 < argc) lat = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--max-mismatch") && i + 1 < argc) max_mm = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--debug") && i + 1 < argc) debug_clocks = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--memlog") && i + 1 < argc) memlog_path = argv[++i];
     }
     std::vector<uint8_t> rom(0x400000), ram(0x40000, 0), dram(0x80000, 0);
     {
@@ -116,6 +127,20 @@ int main(int argc, char **argv)
     uint64_t clocks = 0, n_acc = 0, n_mm = 0, n_mem = 0;
     int midi[2] = {1, 1};
     bool unknown_seen = false;
+    // profile
+    enum { P_CYCLE, P_HELD, P_TOP_S4, P_TOP_SCHED, P_TOP_MIDI, P_PUMP, P_DEV, P_POST, P_BUSY, P_INTC, P_REFRESH,
+           P_COST, P_MEMDATA, P_MEMPORT, P_ONRAM, P_RUN, P_OTHER, P_N };
+    static const char *const pname[P_N] = {"CPU cycle (CE)", "held cycle (SWP30 write)", "top: SCI4 timer",
+        "top: scheduler step", "top: MIDI-in change", "scheduler catch-ups after an operation", "device operations",
+        "interrupt taken", "a unit's later clocks (busy)", "INTC settling", "refresh hold", "waiting for the BSC cost",
+        "waiting for memory data", "memory port busy (new read)", "on-chip RAM read", "pacer (run low)", "other"};
+    uint64_t prof[P_N] = {};
+    std::vector<uint32_t> per_sample;            // clocks each sample's CPU cycles took
+    uint64_t debt = 0, sample_end = 0, sample_clocks = 0;
+    auto next_boundary = [&]() { debt += 28000000; const uint64_t c = debt / 44100; debt -= c * 44100; sample_end += c; };
+    next_boundary();
+    std::FILE *memlog = memlog_path ? std::fopen(memlog_path, "wb") : nullptr;
+    uint64_t last_now = 0, last_progress = 0;
     auto mem_value = [&](uint32_t a, int size) -> uint32_t {
         auto rd8 = [&](uint32_t x) -> uint32_t {
             if (x < 0x400000) return rom[x];
@@ -150,7 +175,16 @@ int main(int argc, char **argv)
         }
         top.midi_in = (midi[1] << 1) | midi[0];
         // memory
-        if (top.mem_req && mem_cnt < 0) mem_cnt = lat;
+        if (top.mem_req && mem_cnt < 0) {
+            mem_cnt = lat;
+            if (memlog) {
+                const uint32_t a = top.mem_addr;
+                const unsigned area = a < 0x400000 ? 0 : a < 0x440000 ? 1 : (a >= 0x1000000 && a < 0x1080000) ? 2 : 3;
+                const uint8_t rec[5] = {uint8_t(a), uint8_t(a >> 8), uint8_t(a >> 16), uint8_t(a >> 24),
+                                        uint8_t((top.mem_wr ? 1 : 0) | (unsigned(top.mem_size) << 1) | (area << 4))};
+                std::fwrite(rec, 1, 5, memlog);
+            }
+        }
         if (top.mem_req && mem_cnt == 0) {
             const uint32_t a = top.mem_addr;
             const int size = top.mem_size;
@@ -191,6 +225,29 @@ int main(int argc, char **argv)
                 if (n_mm >= uint64_t(max_mm)) break;
             }
         }
+        {
+            auto *r = rp;
+            const int st = r->mu2000_cpu__DOT__st;
+            int k;
+            if (r->mu2000_cpu__DOT__ce && r->mu2000_cpu__DOT__tick) k = P_CYCLE;
+            else if (r->mu2000_cpu__DOT__tick) k = P_HELD;
+            else if (st == 1) k = r->mu2000_cpu__DOT__periph_busy ? P_BUSY : P_PUMP;
+            else if (st == 3) k = r->mu2000_cpu__DOT__periph_busy ? P_BUSY : P_DEV;
+            else if (st == 4) k = P_POST;
+            else if (r->mu2000_cpu__DOT__periph_busy) k = P_BUSY;
+            else if (st == 0 && r->mu2000_cpu__DOT__top_pending)
+                k = r->mu2000_cpu__DOT__s4_valid ? P_TOP_S4 : r->mu2000_cpu__DOT__sched_step ? P_TOP_SCHED : P_TOP_MIDI;
+            else if (!r->mu2000_cpu__DOT__intc_settled) k = P_INTC;
+            else if (!top.run) k = P_RUN;
+            else if (r->mu2000_cpu__DOT__rf_go || r->mu2000_cpu__DOT__bsc_hold) k = P_REFRESH;
+            else if (r->mu2000_cpu__DOT__new_acc) k = P_MEMPORT;
+            else if (r->mu2000_cpu__DOT__bus_req && !r->mu2000_cpu__DOT__c_known) k = P_COST;
+            else if (r->mu2000_cpu__DOT__bus_req && r->mu2000_cpu__DOT__r_onram && !r->mu2000_cpu__DOT__rd_have) k = P_ONRAM;
+            else if (r->mu2000_cpu__DOT__bus_req) k = P_MEMDATA;
+            else k = P_OTHER;
+            prof[k]++;
+            sample_clocks++;
+        }
         if (clocks < uint64_t(debug_clocks))
             std::fprintf(stderr, "clk %llu now %llu st %d ce %d tick %d bus_req %d a %08x ba %x wr %d rem %u in_acc %d dev %d rdh %d mreq %d mack %d wait %d hold %d q %u creq %d mbusy %d sleep %d pc %08x\n",
                          (unsigned long long)clocks, (unsigned long long)top.now, int(rp->mu2000_cpu__DOT__st), int(rp->mu2000_cpu__DOT__ce),
@@ -203,6 +260,18 @@ int main(int argc, char **argv)
         top.clk = 1; top.eval();
         top.clk = 0; top.eval();
         clocks++;
+        if (top.now >= sample_end) {
+            per_sample.push_back(uint32_t(sample_clocks));
+            sample_clocks = 0;
+            next_boundary();
+        }
+        if (top.now != last_now) { last_now = top.now; last_progress = clocks; }
+        else if (clocks - last_progress > 100000) {
+            std::fprintf(stderr, "no progress for 100000 clocks at cycle %llu (state %d)\n", (unsigned long long)top.now,
+                         int(rp->mu2000_cpu__DOT__st));
+            n_mm++;
+            break;
+        }
         if (top.mem_ack) { top.mem_ack = 0; mem_cnt = -1; }
         else if (mem_cnt > 0) mem_cnt--;
         if (top.unknown_access && !unknown_seen) {
@@ -214,5 +283,28 @@ int main(int argc, char **argv)
                  "%llu memory requests, %llu mismatches\n", (unsigned long long)top.now, (unsigned long long)clocks,
                  top.now ? double(clocks) / double(top.now) : 0.0, (unsigned long long)n_acc, (unsigned long long)n_mem,
                  (unsigned long long)n_mm);
+    if (memlog) std::fclose(memlog);
+    std::fprintf(stderr, "profile (clocks, share):\n");
+    for (int k = 0; k < P_N; k++)
+        if (prof[k]) std::fprintf(stderr, "  %-40s %12llu  %6.2f%%\n", pname[k], (unsigned long long)prof[k], 100.0 * double(prof[k]) / double(clocks));
+    if (!per_sample.empty()) {
+        std::vector<uint32_t> v = per_sample;
+        std::sort(v.begin(), v.end());
+        double sum = 0;
+        for (uint32_t x : v) sum += x;
+        uint64_t over = 0;
+        int64_t deficit = 0, worst = 0;
+        size_t run = 0, worst_run = 0;
+        for (uint32_t x : per_sample) {
+            if (x > 1133) { over++; run++; worst_run = std::max(worst_run, run); } else run = 0;
+            deficit = std::max<int64_t>(0, deficit + int64_t(x) - 1133);
+            worst = std::max(worst, deficit);
+        }
+        auto pct = [&](double p) { return v[std::min(v.size() - 1, size_t(p * double(v.size())))]; };
+        std::fprintf(stderr, "per sample (%zu samples, budget 1133 clocks at 50 MHz): mean %.1f, median %u, p99 %u, p99.9 %u, "
+                     "max %u; %llu over budget (%.3f%%), longest run %zu; the deepest backlog %lld clocks = an audio FIFO of %lld samples\n",
+                     v.size(), sum / double(v.size()), pct(0.5), pct(0.99), pct(0.999), v.back(), (unsigned long long)over,
+                     100.0 * double(over) / double(v.size()), worst_run, (long long)worst, (long long)((worst + 1132) / 1133));
+    }
     return n_mm ? 1 : 0;
 }

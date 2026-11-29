@@ -175,6 +175,8 @@ def bsc_op(a, rnd):
         hi = rnd.choice([0x38, 0x80 | rnd.randrange(0x68), 0x40 | rnd.randrange(0x40), 0x0C, 0x06, 0x01,
                          0x02, 0x14, 0x18, rnd.randrange(0x100)]) << 8
         rs = rnd.choice([0, 4])
+        if not rs and (hi >> 13) == 0b001:                   # function set: keep the 8-bit bus (DL = 1),
+            hi |= 0x10 << 8                                  # as the firmware does (4-bit mode not built)
         a.load32(0, hi | rs | 0x10)                          # E = 1, R/W = 0
         a.w(0x8100 | 14 << 4)                                # MOV.W R0,@(0,R14): PEDR
         a.load32(0, hi | rs)

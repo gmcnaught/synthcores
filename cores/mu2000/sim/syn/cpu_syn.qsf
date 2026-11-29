@@ -20,6 +20,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_port.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_bsc.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_sched.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/sh2/sh7043_periph.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../../../modules/synthframe/hdl/panel/synthframe_hd44780.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/mu2000_board_io.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/mu2000_sci4.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../hdl/mu2000_cpu.sv
