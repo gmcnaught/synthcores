@@ -38,6 +38,7 @@ module sh7043_mtu_ch #(
     output logic [15:0] rdata,
     output logic [5:0]  raise,       // this op raised: TGIA-D, TCIV (bit 4)
     output logic [47:0] event_time,
+    output logic        busy,        // the recalc clocks after a write, a catch-up or an enable change
     output logic        req          // the op calls the CPU's internal_update (recalc_event from a write: active, event changed)
 );
     typedef struct packed {
@@ -124,12 +125,15 @@ module sh7043_mtu_ch #(
         if (at_now) s.skip = 1'b1;
     endtask
 
-    // the reference's recalc_event(cur)
-    task automatic recalc(inout st_t s, input logic [47:0] cur);
-        logic [31:0] delay;
-        if (!s.active || !s.clock_ok) begin s.ev = 48'd0; return; end
+    // the reference's recalc_event(cur), in three clocks after the operation (rec_*): the clear
+    // compare and the delay to the next enabled match or overflow; then
+    // ((((cur + 2^div - phase) >> div) + delay - 1) << div) + phase in two clocks without 48-bit
+    // shifters. NO_EV: no event (stopped, an external clock, or nothing enabled).
+    localparam logic [31:0] NO_EV = 32'hffffffff;
+    task automatic rec_delay(inout st_t s, output logic [31:0] delay);
+        delay = NO_EV;
+        if (!s.active || !s.clock_ok) return;
         s.cc = s.clr < 3'd4 ? {1'b0, tgr_of(s, int'(s.clr))} + 17'd1 : 17'h10000;
-        delay = 32'hffffffff;
         if (s.tier[4] && (s.cc == 17'h10000 || {1'b0, s.tcnt} >= s.cc))
             delay = 32'h10000 - {16'h0, s.tcnt};
         for (int i = 0; i < TGRS; i++)
@@ -137,7 +141,7 @@ module sh7043_mtu_ch #(
                 logic [31:0] nd;
                 logic [15:0] cmp;
                 cmp = tgr_of(s, i) + 16'd1;
-                nd = 32'hffffffff;
+                nd = NO_EV;
                 if (cmp > s.tcnt) begin
                     if ({1'b0, s.tcnt} >= s.cc || {1'b0, cmp} <= s.cc) nd = {16'h0, cmp} - {16'h0, s.tcnt};
                 end else if ({1'b0, cmp} <= s.cc) begin
@@ -146,20 +150,20 @@ module sh7043_mtu_ch #(
                 end
                 if (delay > nd) delay = nd;
             end
-        // ((((cur + 2^div - phase) >> div) + delay - 1) << div) + phase, without 48-bit shifters
-        if (delay != 32'hffffffff) begin
-            logic [47:0] x, m;
-            m = 48'((16'd1 << s.div) - 16'd1);
-            x = cur + 48'(m) + 48'd1 - 48'(s.phase);
-            s.ev = (x & ~m) + (48'(delay - 32'd1) << s.div) + 48'(s.phase);
-        end
-        else
-            s.ev = 48'd0;
     endtask
 
     // One operation a clock, in the reference's order: the update (update_counter) if the
     // operation makes one, then the register change, then recalc_event if it makes one. Each of
     // the three is built once (Quartus makes a copy per call site).
+    logic [1:0]  ph;                 // 0: idle or a one-clock operation; 1-3: the recalc clocks
+    st_t         s_r;
+    logic [47:0] cur_r, x_r, dsh_r;
+    logic [31:0] delay_r;
+    logic        req_k;               // the operation was a write or an enable change (req)
+    logic        do_rec_c;
+    logic [47:0] rec_cur_c;
+    assign busy = ph != 2'd0;
+
     always_comb begin
         st_t s;
         logic [5:0] rs;
@@ -238,12 +242,24 @@ module sh7043_mtu_ch #(
                 default: ;
             endcase
         end
-        if (do_rec) recalc(s, rec_cur);
         rdata = rd;
         raise = rs;
-        req = op_valid && (op_kind == 4'd1 || op_kind == 4'd3) && s.active && s.ev != st.ev;
+        do_rec_c = do_rec;
+        rec_cur_c = rec_cur;
         st_next = s;
     end
+
+    // the recalc clocks
+    logic [47:0] m_r, ev_new;
+    logic [31:0] delay_c;
+    st_t         s_d;
+    always_comb begin
+        s_d = s_r;
+        rec_delay(s_d, delay_c);
+        m_r = 48'((16'd1 << s_r.div) - 16'd1);
+        ev_new = delay_r == NO_EV ? 48'd0 : (x_r & ~m_r) + dsh_r + 48'(s_r.phase);
+    end
+    assign req = ph == 2'd3 && req_k && s_r.active && ev_new != st.ev;
 
     assign event_time = st.ev;
 
@@ -257,19 +273,39 @@ module sh7043_mtu_ch #(
             st.clock_ok <= 1'b1;
             st.clr <= 3'd4;
             st.cc <= 17'd1;
+            ph <= 2'd0; s_r <= '0; cur_r <= '0; x_r <= '0; dsh_r <= '0; delay_r <= '0; req_k <= 1'b0;
         end else begin
-            st <= st_next;
-            if (tick) begin
-                // the eager counter moves to now (unless an update at now already did)
-                if (st_next.skip) st.skip <= 1'b0;
-                else if (steps_at_now(st_next)) begin
-                    logic [15:0] v;
-                    logic [4:0] fl;
-                    v = st_next.e; fl = st_next.u;
-                    step(st_next, v, fl);
-                    st.e <= v; st.u <= fl;
+            case (ph)
+                2'd0: if (op_valid) begin
+                    if (do_rec_c) begin
+                        s_r <= st_next; cur_r <= rec_cur_c; ph <= 2'd1;
+                        req_k <= op_kind == 4'd1 || op_kind == 4'd3;
+                    end else
+                        st <= st_next;
+                end else if (tick) begin
+                    // the eager counter moves to now (unless an update at now already did); no
+                    // operation is ever on a tick clock
+                    if (st.skip) st.skip <= 1'b0;
+                    else if (steps_at_now(st)) begin
+                        logic [15:0] v;
+                        logic [4:0] fl;
+                        v = st.e; fl = st.u;
+                        step(st, v, fl);
+                        st.e <= v; st.u <= fl;
+                    end
                 end
-            end
+                2'd1: begin s_r <= s_d; delay_r <= delay_c; ph <= 2'd2; end
+                2'd2: begin
+                    x_r <= cur_r + m_r + 48'd1 - 48'(s_r.phase);
+                    dsh_r <= 48'(delay_r - 32'd1) << s_r.div;
+                    ph <= 2'd3;
+                end
+                default: begin
+                    st <= s_r;
+                    st.ev <= (!s_r.active || !s_r.clock_ok) ? 48'd0 : ev_new;
+                    ph <= 2'd0;
+                end
+            endcase
         end
     end
 endmodule

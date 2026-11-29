@@ -211,6 +211,7 @@ struct periph_check {
 			m.now = now; m.tick = 0; m.x_op_valid = 0; m.brd_valid = 0; m.s4_valid = 0; m.sched_step = 0;
 			m.eval();
 			if (!m.periph_busy) return;
+			collect();
 			clock();
 			n_busy++;
 		}
@@ -289,13 +290,14 @@ struct periph_check {
 			}
 		}
 		m.eval();
-		const u16 rd = m.rdata;
 		const unsigned irq = m.cmt_irq;
 		const unsigned r0 = m.mtu_raise0, r1 = m.mtu_raise1, r3 = m.mtu_raise3;
 		const unsigned s0 = m.sci_raise0, s1 = m.sci_raise1;
 		collect();
 		clock();
 		m.x_op_valid = 0;
+		settle();                 // the units' later clocks (MTU, CMT); then the read's value
+		const u16 rd = m.rdata_q;
 		pump();
 		n_ops++;
 		if (log)

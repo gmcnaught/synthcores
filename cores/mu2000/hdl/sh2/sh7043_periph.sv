@@ -27,6 +27,7 @@ module sh7043_periph (
     input  logic [2:0]  op_line,
     input  logic        op_state,
     output logic [15:0] rdata,
+    output logic [15:0] rdata_q,          // the last read's value, valid once periph_busy is low after it
     output logic [1:0]  cmt_irq,
     output logic        cmt_cu_after,
     output logic [47:0] cmt_next_event,
@@ -53,6 +54,7 @@ module sh7043_periph (
     output logic [31:0] bsc_n_refresh,
     output logic        periph_busy,     // an SCI is recomputing its divider phase: hold operations and ticks
     output logic        bsc_hold,        // the BSC made a refresh instead of answering the cost query: keep it on
+    output logic        bsc_due,         // a refresh is due (registered): an external access's query will hold
     // the scheduler (MU2000_COSIM_SCHED): sched_step clocks carry its catch-ups instead of the
     // reference's (which the harness then does not send)
     input  logic        hw_int,          // the INTC takes the units' raises from the HDL (0: only as operations, for the Y2 check)
@@ -98,11 +100,17 @@ module sh7043_periph (
     wire bsc_sel = op_addr >= 32'hffff8620 && op_addr < 32'hffff8632;
     logic [15:0] bsc_rd;
     logic        sci_busy0, sci_busy1;
-    assign periph_busy = sci_busy0 || sci_busy1;
+    logic        mtu_busy, cmt_busy, cmt_rd_late;
+    assign periph_busy = sci_busy0 || sci_busy1 || mtu_busy || cmt_busy;
+    // the last read's value, for after the operation's clocks (the CMT gives its own a clock later)
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) rdata_q <= 16'h0;
+        else if (cmt_rd_late) rdata_q <= cmt_rd;
+        else if (x_op_valid && x_op_kind == 3'd0) rdata_q <= rdata;
     sh7043_bsc bsc (
         .clk, .rst_n, .now, .op_valid(op_valid && ((op_kind < 3'd2 && bsc_sel) || op_kind == 3'd7)), .op_kind,
         .op_addr, .op_wdata, .op_wmask, .op_size(op_wmask[2:0]), .op_write(op_state),
-        .rdata(bsc_rd), .cost(bsc_cost), .n_refresh(bsc_n_refresh), .hold(bsc_hold)
+        .rdata(bsc_rd), .cost(bsc_cost), .n_refresh(bsc_n_refresh), .hold(bsc_hold), .tick, .due_r(bsc_due)
     );
     sh7043_port port (
         .clk, .rst_n, .op_valid(op_valid && op_kind < 3'd2 && port_sel), .op_kind(op_kind[0]),
@@ -137,14 +145,16 @@ module sh7043_periph (
         .clk, .rst_n, .now, .tick,
         .op_valid(op_valid && (op_kind == 3'd2 || (op_kind < 3'd2 && mtu_sel))), .op_kind(op_kind[1:0]), .op_at_now,
         .op_size8, .op_addr(op_addr[11:0]), .op_wdata, .op_wmask,
-        .rdata(mtu_rd), .raise0(mtu_raise0), .raise1(mtu_raise1), .raise3(mtu_raise3), .next_event(mtu_next_event), .req(mtu_req)
+        .rdata(mtu_rd), .raise0(mtu_raise0), .raise1(mtu_raise1), .raise3(mtu_raise3), .next_event(mtu_next_event), .req(mtu_req),
+        .busy(mtu_busy)
     );
 
     sh7043_cmt cmt (
         .clk, .rst_n, .now, .tick,
         .op_valid(op_valid && (op_kind == 3'd2 || (op_kind < 3'd2 && cmt_sel))), .op_kind(op_kind[1:0]), .op_at_now,
         .op_off(op_addr[3:0]), .op_wdata, .op_wmask,
-        .rdata(cmt_rd), .irq(cmt_irq), .cu_after(cmt_cu_after), .next_event(cmt_next_event)
+        .rdata(cmt_rd), .rdata_late(cmt_rd_late), .busy(cmt_busy), .irq(cmt_irq), .cu_after(cmt_cu_after),
+        .next_event(cmt_next_event)
     );
     // the units' raises by vector (64 + bit): MTU0 88-92, MTU1 96-100, MTU3 112-116, SCI0 128-131,
     // SCI1 132-135, ADI0/1 136/137, CMI0/1 144/148

@@ -29,7 +29,8 @@ module mu2000_sci4 (
     output logic [7:0]  rdata,
     output logic [3:0]  irq,          // the channels' interrupt lines (0/1: IRQ0, 3: IRQ1 on the board)
     output logic [3:0]  irq_next,     // the lines after this clock's operation (the INTC takes them on the same edge)
-    output logic        timers_due    // a timer is due by now
+    input  logic        tick,         // now moves on by one after this clock
+    output logic        timers_due    // a timer is due by now (registered: computed from the next state and time)
 );
     localparam logic [47:0] NEVER = '1;
 
@@ -78,7 +79,19 @@ module mu2000_sci4 (
                 best = ch[i].expire; due_ch = 2'(i); any_due = 1'b1;
             end
     end
-    assign timers_due = any_due;
+    // timers_due a clock ahead, from the state and the time after this clock
+    logic due_r;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) due_r <= 1'b0;
+        else begin
+            logic [47:0] tn;
+            logic d;
+            tn = tick ? now + 48'd1 : now;
+            d = 1'b0;
+            for (int i = 0; i < 4; i++) if (nx[i].expire != NEVER && nx[i].expire <= tn) d = 1'b1;
+            due_r <= d;
+        end
+    assign timers_due = due_r;
 
     always_comb begin
         logic [7:0] rd;

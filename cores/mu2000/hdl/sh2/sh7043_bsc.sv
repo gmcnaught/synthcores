@@ -33,7 +33,10 @@ module sh7043_bsc (
     output logic [15:0] rdata,
     output logic [31:0] cost,        // query result
     output logic [31:0] n_refresh,
-    output logic        hold         // a query made a refresh instead: keep it on
+    output logic        hold,        // a query made a refresh instead: keep it on
+    input  logic        tick,        // now moves on by one after this clock
+    output logic        due_r        // a refresh is due (registered from the next state and time): an
+                                     // external query will hold
 );
     typedef struct packed {
         logic [15:0] bcr1, bcr2, wcr1, wcr2, dcr, rtcsr, rtcnt, rtcor;
@@ -215,6 +218,10 @@ module sh7043_bsc (
     end
 
     assign n_refresh = st.n_refresh;
+
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) due_r <= 1'b0;
+        else due_r <= cks_div(st_next.rtcsr) != 13'd0 && st_next.next_refresh <= 64'(tick ? now + 48'd1 : now);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin

@@ -22,6 +22,7 @@ module sh7043_periph_cosim (
     input  logic [2:0]  op_line,
     input  logic        op_state,
     output logic [15:0] rdata,
+    output logic [15:0] rdata_q,      // the last read's value once periph_busy is low
     output logic [1:0]  cmt_irq,
     output logic        cmt_cu_after,
     output logic [47:0] cmt_next_event,
@@ -71,7 +72,7 @@ module sh7043_periph_cosim (
     logic [3:0] s4_irq_next;
     mu2000_sci4 sci4 (
         .clk, .rst_n, .now, .op_valid(s4_valid), .op_kind(s4_kind), .op_off(s4_off), .op_data(s4_data),
-        .rdata(s4_rdata), .irq(s4_irq), .irq_next(s4_irq_next), .timers_due(s4_due)
+        .rdata(s4_rdata), .irq(s4_irq), .irq_next(s4_irq_next), .tick, .timers_due(s4_due)
     );
     mu2000_board_io board (
         .clk, .rst_n, .now, .op_valid(brd_valid), .op_kind(brd_kind), .op_addr(brd_addr), .op_data(brd_data),
@@ -79,7 +80,7 @@ module sh7043_periph_cosim (
     );
     sh7043_periph u (
         .clk, .rst_n, .now, .tick, .x_op_valid, .x_op_kind, .x_op_at_now, .op_addr, .op_size8, .op_wdata, .op_wmask,
-        .op_vec, .op_line, .op_state, .rdata, .cmt_irq, .cmt_cu_after, .cmt_next_event, .mtu_raise0, .mtu_raise1,
+        .op_vec, .op_line, .op_state, .rdata, .rdata_q, .cmt_irq, .cmt_cu_after, .cmt_next_event, .mtu_raise0, .mtu_raise1,
         .mtu_raise3, .mtu_next_event, .intc_level, .intc_vector, .sci_raise0, .sci_raise1, .sci_txd, .sci_next_event0,
         .sci_next_event1, .sci_dbg0, .sci_dbg1, .adc_in, .adc_raise, .adc_next_event0, .adc_next_event1, .port_ext_a,
         .port_ext_e, .port_a_dr, .port_a_io, .port_e_dr, .port_e_io, .port_pfc, .bsc_cost, .bsc_n_refresh, .periph_busy,

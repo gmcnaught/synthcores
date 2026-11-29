@@ -61,11 +61,12 @@ int main(int argc, char **argv)
         return 2;
     }
     uint64_t max_cycles = ~0ull;
-    int lat = 2, max_mm = 10;
+    int lat = 2, max_mm = 10, debug_clocks = 0;
     for (int i = 3; i < argc; i++) {
         if (!std::strcmp(argv[i], "--cycles") && i + 1 < argc) max_cycles = std::strtoull(argv[++i], nullptr, 0);
         else if (!std::strcmp(argv[i], "--lat") && i + 1 < argc) lat = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--max-mismatch") && i + 1 < argc) max_mm = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--debug") && i + 1 < argc) debug_clocks = std::atoi(argv[++i]);
     }
     std::vector<uint8_t> rom(0x400000), ram(0x40000, 0), dram(0x80000, 0);
     {
@@ -104,6 +105,12 @@ int main(int argc, char **argv)
     top.eval();
     top.rst_n = 0; top.eval();
     top.rst_n = 1; top.eval();
+    // as the co-simulation: R0-R15, PR, MACH and MACL 0 after reset (the reference's values; the
+    // core's simulation start values differ, the chip's are undefined)
+    for (int r = 0; r < 17; r++) rp->mu2000_cpu__DOT__core__DOT__regfile__DOT__GR[r] = 0;
+    rp->mu2000_cpu__DOT__core__DOT__regfile__DOT__GR0 = 0;
+    rp->mu2000_cpu__DOT__mult__DOT__MACH = 0;
+    rp->mu2000_cpu__DOT__mult__DOT__MACL = 0;
 
     int mem_cnt = -1;
     uint64_t clocks = 0, n_acc = 0, n_mm = 0, n_mem = 0;
@@ -164,7 +171,7 @@ int main(int argc, char **argv)
             top.mem_ack = 0;
         top.eval();
         // a device access completing on this clock (the CE clock of its last cycle)
-        const bool done = rp->mu2000_cpu__DOT__st == 2 && rp->mu2000_cpu__DOT__ce && !rp->mu2000_cpu__DOT__mem_wait_c &&
+        const bool done = rp->mu2000_cpu__DOT__res_cnt >= 8 && rp->mu2000_cpu__DOT__ce && !rp->mu2000_cpu__DOT__mem_wait_c &&
                           rp->mu2000_cpu__DOT__bus_req;
         if (done) {
             const uint32_t a = rp->mu2000_cpu__DOT__acc_addr;
@@ -184,12 +191,24 @@ int main(int argc, char **argv)
                 if (n_mm >= uint64_t(max_mm)) break;
             }
         }
+        if (clocks < uint64_t(debug_clocks))
+            std::fprintf(stderr, "clk %llu now %llu st %d ce %d tick %d bus_req %d a %08x ba %x wr %d rem %u in_acc %d dev %d rdh %d mreq %d mack %d wait %d hold %d q %u creq %d mbusy %d sleep %d pc %08x\n",
+                         (unsigned long long)clocks, (unsigned long long)top.now, int(rp->mu2000_cpu__DOT__st), int(rp->mu2000_cpu__DOT__ce),
+                         int(rp->mu2000_cpu__DOT__tick), int(rp->mu2000_cpu__DOT__bus_req), unsigned(rp->mu2000_cpu__DOT__bus_a),
+                         unsigned(rp->mu2000_cpu__DOT__bus_ba), int(rp->mu2000_cpu__DOT__core_wr), unsigned(rp->mu2000_cpu__DOT__remaining),
+                         int(rp->mu2000_cpu__DOT__in_acc), int(rp->mu2000_cpu__DOT__dev_done), int(rp->mu2000_cpu__DOT__rd_have),
+                         int(top.mem_req), int(top.mem_ack), int(rp->mu2000_cpu__DOT__mem_wait_c), int(rp->mu2000_cpu__DOT__bsc_hold),
+                         unsigned(rp->mu2000_cpu__DOT__bsc_cost), int(rp->mu2000_cpu__DOT__core_req), int(rp->mu2000_cpu__DOT__mult_busy),
+                         int(rp->mu2000_cpu__DOT__sleep), unsigned(rp->mu2000_cpu__DOT__core__DOT__PC));
         top.clk = 1; top.eval();
         top.clk = 0; top.eval();
         clocks++;
         if (top.mem_ack) { top.mem_ack = 0; mem_cnt = -1; }
         else if (mem_cnt > 0) mem_cnt--;
-        if (top.unknown_access && !unknown_seen) { std::fprintf(stderr, "unknown access near cycle %llu\n", (unsigned long long)top.now); unknown_seen = true; }
+        if (top.unknown_access && !unknown_seen) {
+            std::fprintf(stderr, "unknown access near cycle %llu: %08x\n", (unsigned long long)top.now, unsigned(rp->mu2000_cpu__DOT__key_a));
+            unknown_seen = true;
+        }
     }
     std::fprintf(stderr, "mu2000_cpu_bench: %llu cycles in %llu clocks (%.3f a cycle), %llu device accesses compared, "
                  "%llu memory requests, %llu mismatches\n", (unsigned long long)top.now, (unsigned long long)clocks,
